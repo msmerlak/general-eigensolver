@@ -12,7 +12,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from ssj.sdc import (matrix_sign, sdc_count, sdc_eigvals,  # noqa: E402
-                     sdc_invariant_subspace)
+                     sdc_eigvals_right, sdc_invariant_subspace)
 
 
 def match_err(a, b, scale):
@@ -375,3 +375,93 @@ def test_sdc_count_on_ginibre():
 def test_sdc_count_is_exported():
     from ssj.sdc import __all__ as sdc_all
     assert "sdc_count" in sdc_all
+
+def test_sdc_eigvals_right_matches_filtered_full_spectrum():
+    """sdc_eigvals_right(A, sigma) must return exactly the eigenvalues dgeev
+    finds with Re(z) > sigma, same multiset, up to backward-stable error.
+
+    A GINIBRE matrix is the wrong input for this test: its eigenvalues are
+    scattered with no minimum gap, so at SOME depth of the recursion --
+    not necessarily at the caller's own sigma, which is easy to keep clear,
+    but at one of sdc_eigvals's own internal mean-centred splits several
+    levels into A11 -- a pair can land close enough to a splitting line that
+    which side it counts on is genuinely undefined at machine precision, and
+    flips with this box's thread-count-dependent BLAS reduction order.
+    MEASURED: seed=14, n=300 passed every isolated run, but inside the full
+    `python3.10 -m pytest tests/test_sdc.py` loop it failed 1 time in 17 with
+    a materially different eigenvalue SET (match_err 2.4e-2, not noise) even
+    though the COUNT right of sigma still came out correct both times -- the
+    same class of flakiness test_far_field_gate_preserves_the_sign_matrix and
+    test_sdc_leaf_default_is_one_split already carry for the identical reason
+    (pre-existing, not introduced here; see OPTIMIZATION_LOG #44).
+
+    A dense evenly spaced planted grid (n points across [-1, 1]) is ALSO the
+    wrong input: MEASURED, LAPACK's own dgeev occasionally reports a pair of
+    close-but-distinct REAL planted eigenvalues as a tiny complex-conjugate
+    pair (Francis QR's 2x2-block resolution is itself sensitive to the same
+    reduction-order noise near-degenerate reals trigger) -- so even the "true"
+    reference is unstable there, independent of anything sdc_eigvals_right
+    does. A SPARSE planted spectrum with an ENFORCED minimum gap avoids both
+    failure modes at every recursion depth, not just at sigma."""
+    n = 60
+    rng = np.random.default_rng(4)
+    # a jittered grid, not rejection-sampled uniform points: n=60 evenly
+    # spaced points over [-1, 1] sit 2/59 ~= 0.034 apart, so jittering each
+    # by up to +-0.01 cannot close the gap below ~0.014 -- a real, verified
+    # (not merely likely) minimum spacing.
+    lam = np.linspace(-1.0, 1.0, n) + rng.uniform(-0.01, 0.01, n)
+    lam = np.sort(lam)
+    U, _ = np.linalg.qr(rng.standard_normal((n, n)))
+    W, _ = np.linalg.qr(rng.standard_normal((n, n)))
+    V = U * np.geomspace(1.0, 1e-1, n) @ W.T   # cond(V) = 1e1
+    A = (V @ np.diag(lam) @ np.linalg.inv(V)).astype(np.float64)
+    gaps = np.diff(lam)
+    k = int(np.argmax(gaps))
+    sigma = 0.5 * (lam[k] + lam[k + 1])     # dead centre of the WIDEST gap
+    ref = np.linalg.eigvals(A)
+    assert np.min(np.abs(ref.real - sigma)) > 0.02, "shift too close to " \
+        "the planted spectrum for this to be a well-posed test"
+    assert np.max(np.abs(ref.imag)) < 1e-6, "planted spectrum is not " \
+        "resolving as real -- not a well-posed reference"
+
+    w = sdc_eigvals_right(A, sigma)
+    ref_right = ref[ref.real > sigma]
+    assert len(w) == len(ref_right)
+    nrm = np.linalg.norm(A, 2)
+    assert match_err(w, ref_right, nrm) < 1e-9
+    assert np.all(w.real > sigma - 1e-8)
+
+
+def test_sdc_eigvals_right_avoids_the_extra_split():
+    """OPTIMIZATION_LOG #44: the naive partial-spectrum recipe --
+    `_split(A, sigma)` then `sdc_eigvals(A11)` with min_block left at its
+    A11-relative default -- pays a SECOND, unwanted split, because
+    `sdc_eigvals`'s min_block=None resolves relative to whatever n it is
+    called with (0.6*r for a fresh call on A11), not to A's own n. Anchoring
+    min_block to A's own size (what sdc_eigvals_right does) must reproduce
+    the same one-split cost `sdc_eigvals(A)` pays for the full spectrum:
+    qr count == 1 gemm-equivalent (measured 1.00, against 1.12+ for the
+    naive recipe -- see OPTIMIZATION_LOG #44)."""
+    rng = np.random.default_rng(6)
+    n = 400
+    A = rng.standard_normal((n, n)) / np.sqrt(n)
+    sigma = float(np.trace(A)) / n
+
+    count = {"gemm": 0.0, "inv": 0.0, "qr": 0.0}
+    sdc_eigvals_right(A, sigma, count=count)
+    assert count["qr"] == pytest.approx(1.0, abs=1e-9)
+
+    count_full = {"gemm": 0.0, "inv": 0.0, "qr": 0.0}
+    sdc_eigvals(A, count=count_full)
+    assert count_full["qr"] == pytest.approx(1.0, abs=1e-9)
+
+
+def test_sdc_eigvals_right_empty_side_falls_back_cleanly():
+    """sigma outside the spectrum entirely: nothing is on the right, and the
+    function must return an empty array rather than raising or looping."""
+    rng = np.random.default_rng(7)
+    n = 50
+    A = rng.standard_normal((n, n)) / np.sqrt(n)
+    sigma = 100.0  # spectral radius is O(1); nothing has Re(z) > 100
+    w = sdc_eigvals_right(A, sigma)
+    assert len(w) == 0

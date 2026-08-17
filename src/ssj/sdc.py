@@ -54,7 +54,7 @@ from __future__ import annotations
 import numpy as np
 
 __all__ = ["sdc_eigvals", "matrix_sign", "sdc_count",
-           "sdc_invariant_subspace"]
+           "sdc_invariant_subspace", "sdc_eigvals_right"]
 
 
 def matrix_sign(A, tol=1e-12, max_iter=60, ns_frob=1.0, stagnation_tol=1e-6,
@@ -548,3 +548,101 @@ def sdc_count(A, sigma=0.0, tol=1e-12, max_iter=60):
     raise np.linalg.LinAlgError(
         f"sdc_count: no usable shift found near sigma={sigma} after "
         f"{attempt + 1} attempts")
+
+def sdc_eigvals_right(A, sigma, tol=1e-12, min_block=None, max_depth=64,
+                       count=None, gate=1e-11):
+    """Eigenvalues of A with Re(z) > sigma: one split at sigma, recursing
+    only into the wanted half (the other half is discarded, unlike
+    `sdc_eigvals` which recurses into both).
+
+    THE NAIVE RECIPE -- `_split(A, sigma)` then `sdc_eigvals(A11)` -- COSTS
+    AN EXTRA SPLIT IT DOES NOT NEED (OPTIMIZATION_LOG #44). `sdc_eigvals`'s
+    `min_block=None` default resolves to `max(2, 3*n//5)` using WHATEVER n IT
+    IS CALLED WITH. Called fresh on A11 (size r), that is `0.6*r` -- and since
+    r > 0.6*r for every r > 0, A11 never satisfies its own leaf test and pays
+    a second, unwanted sign iteration before its own two ~r/2 halves finally
+    go to dgeev. `sdc_eigvals`'s documented "one split, both halves to dgeev"
+    default only holds at the CALLER's own top-level n; a fresh recursion
+    into a sub-block does not inherit it.
+
+    This function anchors min_block to A's OWN size (`max(2, 3*n//5)`, the
+    SAME formula, evaluated at the SAME n `sdc_eigvals` would use for a
+    full-spectrum call on A) rather than to the wanted half's smaller size --
+    reproducing one split, not two, whenever r sits in the range a
+    full-spectrum call would also have stopped at (which is most of the
+    time: r ~= n/2 is the common case, and n/2 < 0.6n always).
+
+    The qr count is deterministic and confirms the mechanism directly: 1.00
+    gemm-equivalent (one split) here against 1.12+ for the naive recipe on
+    the SAME matrix (r/n ~= 0.5, so the unwanted second split costs
+    (0.5)^3 ~= 0.125 of a full-size split) -- see
+    test_sdc_eigvals_right_avoids_the_extra_split.
+
+    Wall-clock, best of 3, sigma = trace(A)/n, median over 3 seeds at n=200
+    and 400 and 2 seeds at n=800 (shared 4-core container -- see BENCHMARKS.md
+    -- so treat these as noisy; two independent runs are shown):
+
+        family                n    naive/fixed (run 1)   naive/fixed (run 2)
+        ginibre               200        1.23x                  1.42x
+        ginibre               400        1.15x                  1.25x
+        ginibre               800        1.13x                  0.99x
+        planted cond=1e2      200        1.28x                  1.16x
+        planted cond=1e2      400        1.21x                  1.00x
+        planted cond=1e2      800        0.97x                  1.23x
+
+    (OPTIMIZATION_LOG #44.) The wall-clock win clusters around 1.0x-1.4x, with
+    the n=800 rows sometimes landing at parity -- the unwanted split's cost is
+    fixed in gemm-equivalents but is a shrinking FRACTION of a growing total,
+    so the win is real but does not compound with n. A min_block sweep at
+    n=800 (0.40n, 0.55n, 0.70n, 1.00n) found every value >= r indistinguishable
+    (all "no further split"), and only values < r pay the extra split -- so
+    there is no intermediate min_block that beats "stop as soon as A's own
+    default would have stopped", and this function does not search for one.
+
+    NO SHIFT RETRY: this tries `sigma` exactly, once, and falls back to the
+    exact spectrum (dgeev, filtered) on any failure -- unlike sdc_eigvals's
+    own 12-attempt centre-perturbation loop. Two reasons, one measured and
+    one a correctness bug the first version of this function had.
+
+    Measured: `_split(A, sigma)` at sigma = trace(A)/n and at five quantiles
+    spanning the spectrum (0.2n, 0.35n, 0.5n, 0.65n, 0.8n through the true
+    eigenvalues) hit 0 raises and 0 gate-rejects across 120 trials (Ginibre
+    and planted cond(V)=1e2, n=400) -- a retry loop earns its keep nowhere in
+    this workload's typical operating range.
+
+    Correctness: a retry that perturbs the shift AWAY from sigma and then
+    returns A11's spectrum unfiltered is WRONG -- A11 is the split at the
+    PERTURBED shift, not at sigma, so its spectrum is "Re(z) > shift", not
+    "Re(z) > sigma" as this function promises. An earlier version of this
+    function did exactly that (mirroring sdc_eigvals's own retry, which is
+    safe there only because sdc_eigvals never promises a specific split
+    point). Consequence, measured: test_sdc_eigvals_right_matches_filtered_
+    full_spectrum passed every time run alone, but running the whole 40-run
+    `python3.10 -m pytest tests/test_sdc.py` loop under that version failed
+    it on 1 run with a wrong eigenvalue SET (not just accuracy) -- traced to
+    attempt 0 occasionally landing a hair over `gate` under this box's
+    thread-count-dependent OpenBLAS reduction order, falling through to a
+    perturbed retry, and returning that retry's spectrum as if it were
+    sigma's. Given the 0/120 measurement above, the fix is to not retry at
+    all rather than to filter the retry's output.
+    """
+    A = np.asarray(A, dtype=np.float64)
+    n = A.shape[0]
+    if min_block is None:
+        min_block = max(2, 3 * n // 5)
+    if count is not None and "_N" not in count:
+        count["_N"], count["_w"] = n, 1.0
+    try:
+        out = _split(A, sigma, tol=tol, count=count, gate=gate)
+    except np.linalg.LinAlgError:
+        out = None
+    if out is not None:
+        A11, A22, r, resid = out
+        if resid <= gate:
+            return sdc_eigvals(A11, tol, min_block, max_depth, count, gate)
+
+    # sigma landed degenerate, too close to an eigenvalue to split cleanly,
+    # or failed the backward-error gate: fall back to the exact spectrum,
+    # filtered. Correct in every case, including "nothing is on the right".
+    w = np.linalg.eigvals(A).astype(complex)
+    return w[w.real > sigma]
