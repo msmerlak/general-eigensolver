@@ -11,7 +11,8 @@ import numpy as np
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
-from ssj.sdc import matrix_sign, sdc_eigvals, sdc_invariant_subspace  # noqa: E402
+from ssj.sdc import (matrix_sign, sdc_count, sdc_eigvals,  # noqa: E402
+                     sdc_invariant_subspace)
 
 
 def match_err(a, b, scale):
@@ -292,3 +293,85 @@ def test_sdc_beats_naive_eigenvectors_on_a_clustered_near_defective_matrix():
     resid_sdc = _resid(A, Qs)
 
     assert resid_sdc < resid_naive / 5.0
+
+def _planted(n, condV, seed):
+    """A = V diag(lambda) V^-1, lambda ~ N(0,1) (a real spectrum spread
+    across the line), V = U diag(s) W^T with U, W random orthogonal and s
+    log-spaced so cond(V) is exact. Same construction OPTIMIZATION_LOG #43 and #44
+    used to show the sign matrix's OWN accuracy degrades with cond(V) while
+    the eigenvalue COUNT does not."""
+    rng = np.random.default_rng(seed)
+    lam = rng.standard_normal(n)
+    U, _ = np.linalg.qr(rng.standard_normal((n, n)))
+    W, _ = np.linalg.qr(rng.standard_normal((n, n)))
+    if condV == 1.0:
+        V = U
+    else:
+        s = np.logspace(0, np.log10(condV), n)
+        V = U @ (s[:, None] * W.T)
+    A = (V @ (lam[:, None] * np.linalg.inv(V))).real
+    return A, lam
+
+
+@pytest.mark.parametrize("condV", [1.0, 1e1, 1e2, 1e3, 1e4])
+def test_sdc_count_matches_true_count_across_cond_sweep(condV):
+    """The count from ONE sign iteration against a full eigvals count, across
+    the SAME cond(V) sweep #43 measured for the sign matrix's own accuracy
+    (floor 6e-13 at cond(V)=1 to ~1e-5 at cond(V)=1e4). r is an integer, so
+    it only needs trace(S) within 0.5 -- and it is exact at every point in
+    the sweep, including cond(V)=1e4 where matrix_sign's own convergence
+    test (dev < tol=1e-12) is UNREACHABLE and sdc_count relies on accepting
+    a stagnated-but-good-enough S (OPTIMIZATION_LOG #44)."""
+    A, lam = _planted(150, condV, seed=int(condV) + 1)
+    true_k = int(np.sum(lam > 0.0))
+    assert sdc_count(A) == true_k
+
+
+def test_sdc_count_exact_when_sign_matrix_itself_is_inaccurate():
+    """Direct check of the #43/#44 claim, not just the end result: at
+    cond(V)=1e4 the sign matrix S is measurably far from an involution
+    (dev = ||S^2-I||_F/sqrt(n) sits orders above `tol`), yet round(trace) is
+    still bit-exact against the true count. This is the whole reason `tol`
+    and `max_iter` are exposed on sdc_count but do not gate its accuracy --
+    they only affect how the ONE sign iteration is reached, not what the
+    integer comes out to."""
+    n = 150
+    A, lam = _planted(n, 1e4, seed=int(1e4) + 1)
+    true_k = int(np.sum(lam > 0.0))
+    S, _ = matrix_sign(A, stagnation_tol=1e-3)
+    dev = np.linalg.norm(S @ S - np.eye(n), "fro") / np.sqrt(n)
+    assert dev > 1e-8, "test matrix is supposed to leave S visibly inexact"
+    r_exact = 0.5 * (n + np.trace(S))
+    assert abs(r_exact - round(r_exact)) < 0.5
+    assert int(round(r_exact)) == true_k
+    assert sdc_count(A) == true_k
+
+
+def test_sdc_count_retries_past_a_shift_too_close_to_an_eigenvalue():
+    """sigma landing within ~1e-9 of a real eigenvalue makes the sign
+    iteration converge too slowly to finish in a deliberately starved
+    max_iter=20 -- matrix_sign raises LinAlgError directly on that shift.
+    sdc_count must recover by nudging sigma and retrying, landing on the
+    right count rather than propagating the error."""
+    n = 150
+    A, lam = _planted(n, 1e2, seed=999)
+    sigma = float(np.sort(lam)[n // 2]) + 1e-9
+    with pytest.raises(np.linalg.LinAlgError):
+        matrix_sign(A - sigma * np.eye(n), max_iter=20, stagnation_tol=1e-3)
+    true_k = int(np.sum(lam > sigma))
+    assert sdc_count(A, sigma=sigma, max_iter=20) == true_k
+
+
+def test_sdc_count_on_ginibre():
+    """Smoke test on the module's other standard case (spectrum fills a disk
+    rather than sitting on a line)."""
+    rng = np.random.default_rng(7)
+    for n in (100, 250):
+        A = rng.standard_normal((n, n))
+        true_k = int(np.sum(np.linalg.eigvals(A).real > 0.0))
+        assert sdc_count(A) == true_k
+
+
+def test_sdc_count_is_exported():
+    from ssj.sdc import __all__ as sdc_all
+    assert "sdc_count" in sdc_all

@@ -53,7 +53,8 @@ from __future__ import annotations
 
 import numpy as np
 
-__all__ = ["sdc_eigvals", "matrix_sign", "sdc_invariant_subspace"]
+__all__ = ["sdc_eigvals", "matrix_sign", "sdc_count",
+           "sdc_invariant_subspace"]
 
 
 def matrix_sign(A, tol=1e-12, max_iter=60, ns_frob=1.0, stagnation_tol=1e-6,
@@ -441,31 +442,109 @@ def sdc_invariant_subspace(A, sigma=0.0, tol=1e-12, gate=1e-11):
     reported (resid near machine epsilon vs SDC's ~1e-12 to 1e-13).
 
     sigma : the eigenvalues wanted are those with Re(z) > sigma.
-    Retries with perturbed shifts (12 attempts, same schedule as
-    sdc_eigvals) since a caller-chosen sigma can land close to an eigenvalue
-    (matrix_sign fails to converge) or produce a split the backward-error
-    gate rejects -- both recoverable by nudging the shift, never by giving up
-    after one try.
+
+    THE RETRY NUDGE MUST STAY TINY, AND THAT IS NOT THE RULE sdc_eigvals USES
+    (OPTIMIZATION_LOG #44). sdc_eigvals retries a failed split at
+    sigma + spread*randn, an O(||A||) jump, and that is correct THERE: it
+    recurses into both halves and concatenates, so where the spectrum gets cut
+    never changes the answer. Here the cut IS the answer -- "Re(z) > sigma" --
+    so a shift that moves far enough to carry eigenvalues across the line
+    returns a different subspace than the one asked for, silently. (Measured
+    on the same family this function is for: an O(spread) retry moves r by
+    tens of eigenvalues.) So the nudge is spread*1e-8, geometrically grown,
+    the same bound sdc_count uses: large enough to break the ill-conditioning
+    that made the split fail, small enough that only an eigenvalue already
+    within ~1e-8 of the line -- where "Re(z) > sigma" is not a well-posed
+    question at double precision -- can change sides.
     """
     A = np.asarray(A, dtype=np.float64)
     n = A.shape[0]
     rng = np.random.default_rng(0)
     spread = float(np.linalg.norm(A, "fro")) / np.sqrt(n)
+    shift = float(sigma)
     for attempt in range(12):
-        shift = sigma if attempt == 0 else sigma + spread * float(
-            rng.standard_normal()) * 0.5 ** (attempt // 4)
         try:
             out = _split(A, shift, tol=tol, gate=gate)
         except np.linalg.LinAlgError:
-            continue
-        if out is None:
-            continue
-        Q, A11, _A22, r, resid = out
-        if resid > gate:
-            continue  # split too inaccurate to trust; try another shift
-        return Q[:, :r], A11
+            out = None
+        if out is not None:
+            Q, A11, _A22, r, resid = out
+            if resid <= gate:
+                return Q[:, :r], A11
+        # Degenerate split, non-convergent sign iteration, or a backward
+        # error above the gate -- all recoverable by nudging off the bad
+        # shift, none by giving up after one try.
+        eps = spread * 1e-8 * (2.0 ** attempt)
+        shift = float(sigma) + eps * float(rng.standard_normal())
 
     raise np.linalg.LinAlgError(
         f"no usable spectral split at sigma={sigma} after 12 shift attempts "
         f"(n={n}); the shift is probably close to an eigenvalue or the "
         f"spectrum has a genuine multiplicity straddling it")
+def sdc_count(A, sigma=0.0, tol=1e-12, max_iter=60):
+    """Count eigenvalues of real A with Re(z) > sigma, via ONE sign matrix.
+
+    r = round(trace((I+S)/2)), S = matrix_sign(A - sigma I). No recursion, no
+    split, no eigendecomposition -- one call to matrix_sign and an O(n) trace.
+    Measured speedup vs a full np.linalg.eigvals call (planted spectra and
+    Ginibre, best of 3, macOS/Accelerate BLAS): 0.8x-1.9x at n=200, 0.8x-1.4x
+    at n=400, and a LOSS -- 0.6x-0.9x -- at n=800 (OPTIMIZATION_LOG #44). This is softer
+    and size-dependent compared to #43's clean 1.80x/1.32x, measured on a
+    different machine/BLAS backend (the module's own OpenBLAS cost table in
+    the module docstring does not apply here) -- one sign iteration's fixed
+    cost (repeated inv + slogdet calls) does not scale down with n as
+    favorably against dgeev on this stack as it did on #43's. The count's
+    CORRECTNESS below does not depend on any of this and was reconfirmed on
+    both machines.
+
+    The count is exact across the WHOLE cond(V) sweep #43 measured for the
+    sign matrix itself: r is an integer, so it only needs trace(S) within
+    1.0, not within `tol` -- accuracy slack the eigenvalues themselves do not
+    have. Measured (planted spectra, n=200-800): individual trace error stays
+    5-11 orders of magnitude BELOW that 0.5 rounding margin even when dev
+    (matrix_sign's own ||X^2-I||_F/sqrt(n)) sits at its cond(V)-set floor --
+    e.g. dev=1.3e-05 at cond(V)=1e4 still gives |trace error|~1.8e-08, and
+    the count was exact in 162/162 runs over cond(V) <= 1e4 and Ginibre.
+    THE TESTED ENVELOPE STOPS AT cond(V)=1e4 and the reason is availability,
+    not accuracy: at cond(V)=1e5 the retry loop below exhausts and this
+    RAISES in 15 of 20 seeds (measured). It never counted wrong in the 5 that
+    returned -- the failure mode past the envelope is refusing to answer, not
+    answering wrongly (OPTIMIZATION_LOG #44).
+
+    Because of that headroom this passes matrix_sign a much
+    looser `stagnation_tol=1e-3` than sdc_eigvals's 1e-6 default: at
+    cond(V)=1e4 the reachable floor (dev ~1.3e-05, measured here) sits ABOVE
+    matrix_sign's own default stagnation_tol, so the default would raise
+    "stagnated" on a perfectly usable trace -- the same shape of bug #43
+    fixed for sdc_eigvals, now specific to what counting actually needs
+    (OPTIMIZATION_LOG #44).
+
+    sigma landing within an eigenvalue's separation from the line makes the
+    sign iteration ill-conditioned or non-convergent (matrix_sign raises
+    LinAlgError); retried with a small perturbation of sigma, growing
+    geometrically over attempts. Unlike sdc_eigvals's shift search, this
+    needs only ONE usable sign matrix, not a clean, well-separated split, so
+    the retry loop is a straight nudge-and-retry rather than a search.
+    """
+    A = np.asarray(A, dtype=np.float64)
+    n = A.shape[0]
+    eye = np.eye(n)
+    spread = float(np.linalg.norm(A, "fro")) / np.sqrt(n)
+    rng = np.random.default_rng(0)
+    shift = float(sigma)
+    for attempt in range(10):
+        try:
+            S, _ = matrix_sign(A - shift * eye, tol=tol, max_iter=max_iter,
+                                stagnation_tol=1e-3)
+        except np.linalg.LinAlgError:
+            # Small relative to `spread`: the count must not silently change
+            # because the shift moved. If sigma sat exactly on an eigenvalue
+            # that eigenvalue's side is decided arbitrarily by the nudge --
+            # unavoidable, since Re(z) = sigma is not a well-posed count.
+            eps = spread * 1e-8 * (2.0 ** attempt)
+            shift = float(sigma) + eps * float(rng.standard_normal())
+            continue
+        return int(round(0.5 * (n + np.trace(S))))
+    raise np.linalg.LinAlgError(
+        f"sdc_count: no usable shift found near sigma={sigma} after "
+        f"{attempt + 1} attempts")
