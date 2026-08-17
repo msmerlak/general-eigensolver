@@ -139,6 +139,26 @@ For the hard remainder — dense, non-normal, far from diagonal — `sdc_eigvals
 with no basin condition, though at 0.13–0.22× of `dgeev` on this CPU. GENERAL.md
 gives the exact break-even condition.
 
+Three things SDC computes that are not a full spectrum, and where its value is
+not speed (OPTIMIZATION_LOG.md #43, #44):
+
+- **`sdc_count(A, sigma)`** — how many eigenvalues have $\mathrm{Re}(z) >
+  \sigma$, from one sign iteration and a trace. The answer is an integer, so
+  it needs the trace within 0.5 rather than within `tol`, and stays exact
+  while the sign matrix itself degrades four orders (measured: exact in
+  162/162 runs over cond(V) ≤ 1e4). Past that envelope it raises rather than
+  answering wrongly. Its *speed* against `dgeev` is machine-specific and
+  turns into a loss at n=800 on this box.
+- **`sdc_invariant_subspace(A, sigma)`** — an orthonormal basis for the
+  invariant subspace of that half-plane, built from one orthogonal
+  similarity and never touching the eigenbasis. It beats a subspace built
+  from `dgeev`'s eigenvectors by ~15× on **locally near-defective** clusters.
+  On merely clustered or well-separated spectra the eigenvector route wins;
+  #44 records that #43's reported nine-order margin does not reproduce.
+- **`sdc_eigvals_right(A, sigma)`** — eigenvalues of one half-plane, avoiding
+  a second unwanted sign iteration that the naive `_split`-then-`sdc_eigvals`
+  recipe pays (1.0–1.4×, at parity by n=800).
+
 Both wins are *dispatchable*: applicability is decided by
 $\rho = \max|W_{ij}|/|d_i-d_j|$, which `ipt_rate` computes in $O(N^2)$ —
 free next to a single gemm — so a caller can pick IPT or LAPACK correctly

@@ -3222,3 +3222,125 @@ nothing (it loses 3 orders on residual there). The partial-spectrum win is
 1.0–1.3×, inside the range where implementation noise lives. And every number
 here is single-threaded CPU Python; the C port and the GPU port were not
 re-measured for these three capabilities.
+
+---
+
+## #44 — shipping #43's three capabilities, and #43's headline does not reproduce
+
+Three agents in isolated worktrees, one capability each, every claim
+re-verified by a second agent that rebuilt the construction from scratch
+rather than rerunning the first one's script. That protocol is the reason
+this entry has a correction in it.
+
+**THE CORRECTION: #43's NINE ORDERS ARE NOT THERE.** #43 reported that on a
+clustered spectrum at cond(V) = 1e3 an invariant subspace built from `dgeev`'s
+eigenvectors collapses to resid 1.2e-02 while SDC holds 3.7e-14. Rebuilt from
+#43's own description — planted spectrum, eigenvalues packed into a 1e-9-wide
+cluster, cond(V) = 1e1 and 1e3, n = 200/300/400 — the naive route does not
+fail at all, and it beats SDC:
+
+```
+  spectrum    cond(V)   resid_naive   resid_sdc   naive/sdc
+  separated     1e+01     2.091e-15   1.389e-13    1.5e-02
+  separated     1e+03     4.111e-16   3.157e-12    1.3e-04
+  CLUSTERED     1e+01     2.121e-15   1.226e-13    1.7e-02
+  CLUSTERED     1e+03     3.734e-16   4.264e-12    8.8e-05
+```
+
+The mechanism says it should be this way. `dgeev` is backward stable, so each
+computed eigenvector satisfies A v ≈ λ v to near machine precision *however
+close its eigenvalue sits to another*; orthonormalizing a subset of them by QR
+then spans an invariant subspace to about the same accuracy. Clustering alone
+does not touch that. What breaks the naive route is the cluster being locally
+**near-defective** — a Jordan-like coupling between adjacent close eigenvalues,
+which makes the individual eigenvectors nearly parallel while their span stays
+well conditioned. Sweeping that coupling η at n=300:
+
+```
+     eta   cond(V)_local   resid_naive   resid_sdc   naive/sdc
+   1e-12        3.41e+02     8.632e-14   7.815e-11     1.1e-03
+   1e-09        3.41e+05     7.332e-11   6.468e-11        1.13
+   1e-08        3.41e+06     5.133e-10   6.681e-11        7.68
+   3e-08        1.02e+07     1.122e-09   7.082e-11       15.85
+```
+
+**The best reproducible margin is ~15×, not 1e9.** It is also fragile: over 20
+seeds at the best η the ratio runs 0.03 to 15.3, and SDC's own split fails
+outright on roughly a third of them. So SDC's non-speed claim survives in
+direction and dies in magnitude — real on locally near-defective clusters,
+absent on merely clustered ones, and never the headline #43 recorded. Whether
+#43 measured a different construction than the one it describes is not
+established; the construction as written does not produce its numbers.
+
+**#43's counting speedup did not reproduce either, and that one is the
+machine.** Correctness did, completely: 162/162 exact over cond(V) ≤ 1e4 and
+Ginibre, n = 200–800, and the integer really does survive the sign matrix's
+own inaccuracy (dev = 1.3e-05 at cond(V) = 1e4 still gives a trace error of
+1.8e-08 against a 0.5 margin). The wall clock did not:
+
+```
+     n   planted (cond 1..1e4)      ginibre
+   200          0.76x - 2.31x   1.25x - 1.88x
+   400          0.79x - 1.35x   1.31x - 1.44x
+   800          0.60x - 0.93x   0.81x - 1.03x   <- a loss at every config
+```
+
+Against #43's clean 1.80×/1.32×. This box is macOS/Accelerate, not the
+OpenBLAS stack the module's cost table was measured on, and #41/#42 already
+established these ratios are machine-specific. The counting *capability* is
+real; its speed advantage is not portable and is not claimed.
+
+**SHIPPED, all three.** `sdc_count(A, sigma)` — one sign iteration and a
+trace. `sdc_invariant_subspace(A, sigma) -> (Q, A11)` — one `_split`, which
+now also returns Q instead of consuming it internally. `sdc_eigvals_right(A,
+sigma)` — the partial-spectrum path, which fixes a real defect in the naive
+recipe: `_split(A, sigma)` then `sdc_eigvals(A11)` lets `min_block=None`
+re-resolve against A11's size instead of A's, so it always pays a second,
+unwanted sign iteration that `sdc_eigvals`'s own default exists to avoid.
+Deterministic evidence, noise-free: qr = 1.12 gemm-equivalents naive against
+1.00 fixed, exactly the predicted outer 1.0 + inner (r/n)³ ≈ 0.125. Wall clock
+1.0×–1.4×, at parity by n=800 — a fixed absolute saving against a growing
+total. Shift-retry on this path is a measured negative: 0 raises and 0
+gate-rejects in 120 trials, so the retry was dropped rather than shipped.
+
+**THE SAME BUG APPEARED IN TWO TRACKS INDEPENDENTLY, AND IT IS A SEMANTIC ONE.**
+`sdc_eigvals` retries a failed split at `sigma + spread·randn`, an O(‖A‖) jump,
+and that is correct there: it recurses into both halves and concatenates, so
+where the cut lands never changes the answer. Copy that loop into anything
+that answers a *one-sided* question and it silently answers a different one —
+the cut is the answer. The partial-spectrum agent hit it in its own draft
+(caught by an intermittent test failure, root-caused, retry removed); the
+subspace agent shipped it, and its verifier did not catch it. Fixed at merge:
+the nudge is `spread·1e-8` grown geometrically, the bound the counting track
+had already chosen for the same reason, small enough that only an eigenvalue
+within ~1e-8 of the line can change sides — and there `Re(z) > sigma` is not
+a well-posed question at double precision anyway. Verified: with σ placed
+exactly on an eigenvalue the returned rank is 59 against a true 60, and the
+true count itself flips 59↔60 across a 1e-9 window.
+
+**A third defect that only merging could find.** The subspace track changed
+`_split` to return Q (a 5-tuple); the partial-spectrum track was written
+against the 4-tuple. Each worktree's tests passed. The integration failed at
+first run. Isolated worktrees buy independence and cost exactly this, and the
+cost is worth paying only because it surfaces at merge rather than in a user's
+call.
+
+**Nineteenth measurement lesson, and it is about this log rather than the
+code.** #43's nine orders stood for one tick because nothing re-derived it —
+the entry was internally consistent, the mechanism it proposed was plausible,
+and the number was memorable. It took a fresh implementation from the written
+description to find that the description does not produce the number. **An
+entry in this file is a claim, and one that has never been rebuilt from its
+own description has not been checked.** #41 said a cost table quoted for
+twenty attempts had expired; this is the same failure with a measurement
+rather than a constant.
+
+**Standing.** SDC's non-speed value is now: an exact spectral count that
+tolerates four orders of sign-matrix error (portable), an invariant subspace
+that beats the eigenvector route by ~15× on locally near-defective clusters
+and loses to it everywhere else (fragile, real), and a partial-spectrum path
+1.0×–1.4× over the naive recipe (small, deterministic). 26 tests pass in
+`tests/test_sdc.py`. Unrelated and pre-existing:
+`test_far_field_gate_preserves_the_sign_matrix[400]` is flaky at roughly 1 run
+in 8 on this box, reproduced at the commit before this work, root-caused to
+thread-count-dependent reduction order flipping a near-line eigenvalue count.

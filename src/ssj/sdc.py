@@ -637,7 +637,7 @@ def sdc_eigvals_right(A, sigma, tol=1e-12, min_block=None, max_depth=64,
     except np.linalg.LinAlgError:
         out = None
     if out is not None:
-        A11, A22, r, resid = out
+        _Q, A11, _A22, _r, resid = out
         if resid <= gate:
             return sdc_eigvals(A11, tol, min_block, max_depth, count, gate)
 
