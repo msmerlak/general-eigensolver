@@ -53,7 +53,7 @@ from __future__ import annotations
 
 import numpy as np
 
-__all__ = ["sdc_eigvals", "matrix_sign"]
+__all__ = ["sdc_eigvals", "matrix_sign", "sdc_invariant_subspace"]
 
 
 def matrix_sign(A, tol=1e-12, max_iter=60, ns_frob=1.0, stagnation_tol=1e-6,
@@ -256,8 +256,12 @@ def _inv_and_logdet(X):
 def _split(A, shift, tol=1e-12, count=None, gate=1e-11):
     """One spectral split at Re(z) = shift.
 
-    Returns (A11, A22, r) or None when the split is degenerate (everything on
-    one side), which tells the caller to try another shift.
+    Returns (Q, A11, A22, r, resid) or None when the split is degenerate
+    (everything on one side), which tells the caller to try another shift. Q
+    is the FULL n x n orthogonal basis from _range_finder -- Q[:, :r] spans
+    range(P) and Q.T @ A @ Q == [[A11, A12], [~0, A22]] (OPTIMIZATION_LOG #44
+    added Q to the return so sdc_invariant_subspace can hand it to the
+    caller instead of only consuming it internally; sdc_eigvals discards it).
     """
     n = A.shape[0]
     if count is not None:
@@ -291,7 +295,7 @@ def _split(A, shift, tol=1e-12, count=None, gate=1e-11):
     # The (2,1) block is zero in exact arithmetic; how far it misses is the
     # split's backward error and is worth surfacing rather than assuming.
     resid = np.linalg.norm(B[r:, :r], "fro") / max(np.linalg.norm(A, "fro"), 1e-300)
-    return B[:r, :r], B[r:, r:], r, resid
+    return Q, B[:r, :r], B[r:, r:], r, resid
 
 
 _G_CACHE = {}
@@ -382,7 +386,7 @@ def sdc_eigvals(A, tol=1e-12, min_block=None, max_depth=64, count=None,
             continue
         if out is None:
             continue
-        A11, A22, r, resid = out
+        _Q, A11, A22, r, resid = out
         if resid > gate:
             # The gate WAS 1e-6, which never fired: measured headroom against
             # what the split actually achieves ran 25892x at n=1024 and 17
@@ -403,3 +407,65 @@ def sdc_eigvals(A, tol=1e-12, min_block=None, max_depth=64, count=None,
     # No usable split found (e.g. a genuine multiple eigenvalue filling the
     # block): fall back rather than loop or return something wrong.
     return np.linalg.eigvals(A).astype(complex)
+
+
+def sdc_invariant_subspace(A, sigma=0.0, tol=1e-12, gate=1e-11):
+    """Orthonormal basis for the A-invariant subspace of Re(z) > sigma.
+
+    Returns (Q, A11): Q is n x r, orthonormal (Q.T @ Q = I), and A11 =
+    Q.T @ A @ Q is the r x r block whose spectrum is EXACTLY the eigenvalues
+    of A with Re(z) > sigma (up to the split's backward error, gated below).
+    One call to _split -- no recursion, no eigendecomposition of A.
+
+    THE INTENDED VALUE IS THE CLUSTERED SPECTRUM, NOT SPEED (OPTIMIZATION_LOG
+    #43). Building an invariant subspace from dgeev's eigenvectors CAN fail
+    when the target eigenvalues sit in a tight cluster AND are locally
+    non-normal (near-defective): individual eigenvectors become nearly
+    parallel even though the subspace they span is not. SDC's Q never
+    touches the eigenbasis -- it comes from ONE orthogonal similarity via the
+    sign function's spectral projector (_range_finder).
+
+    #44's re-measurement is more qualified than #43's headline: plain
+    clustering (a generically-conditioned eigenvector basis, cond(V) = 1e1 or
+    1e3, eigenvalues merely close together) does NOT reproduce a naive-route
+    failure -- dgeev's eigenvectors stayed within 2-4 orders of SDC's own
+    resid, usually MORE accurate. A naive-route failure needs the cluster to
+    also be locally near-defective (a small Jordan-like coupling between
+    adjacent close eigenvalues); on the one such construction that produced
+    a clean, reproducible gap (tests/test_sdc.py,
+    test_sdc_beats_naive_eigenvectors_on_a_clustered_near_defective_matrix)
+    the margin measured is ~15x, not #43's reported 9 orders of magnitude --
+    most (coupling, seed) choices in that same family show no SDC advantage
+    at all, or SDC's own split failing outright once the defect is strong
+    enough. On a well-separated spectrum the eigenvector route wins as #43
+    reported (resid near machine epsilon vs SDC's ~1e-12 to 1e-13).
+
+    sigma : the eigenvalues wanted are those with Re(z) > sigma.
+    Retries with perturbed shifts (12 attempts, same schedule as
+    sdc_eigvals) since a caller-chosen sigma can land close to an eigenvalue
+    (matrix_sign fails to converge) or produce a split the backward-error
+    gate rejects -- both recoverable by nudging the shift, never by giving up
+    after one try.
+    """
+    A = np.asarray(A, dtype=np.float64)
+    n = A.shape[0]
+    rng = np.random.default_rng(0)
+    spread = float(np.linalg.norm(A, "fro")) / np.sqrt(n)
+    for attempt in range(12):
+        shift = sigma if attempt == 0 else sigma + spread * float(
+            rng.standard_normal()) * 0.5 ** (attempt // 4)
+        try:
+            out = _split(A, shift, tol=tol, gate=gate)
+        except np.linalg.LinAlgError:
+            continue
+        if out is None:
+            continue
+        Q, A11, _A22, r, resid = out
+        if resid > gate:
+            continue  # split too inaccurate to trust; try another shift
+        return Q[:, :r], A11
+
+    raise np.linalg.LinAlgError(
+        f"no usable spectral split at sigma={sigma} after 12 shift attempts "
+        f"(n={n}); the shift is probably close to an eigenvalue or the "
+        f"spectrum has a genuine multiplicity straddling it")
