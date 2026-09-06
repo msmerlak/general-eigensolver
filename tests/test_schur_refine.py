@@ -79,6 +79,30 @@ def test_c_path_matches_python():
 
 
 @pytest.mark.parametrize("mk", [_ginibre, _near_sym])
+def test_c2_path_matches_python(mk):
+    import ssj.schur_refine_fast as F
+    if not F.HAVE_C2:
+        pytest.skip("csrc/sylv_lower2.so not built")
+    n = 210
+    A = mk(n, s=7)
+    T32, Q32 = sla.schur(A.astype(np.float32))
+    bounds = block_bounds(T32)
+    Q = Q32.astype(float)
+    T = Q.T @ A @ Q
+    mask = _lower_mask(n, bounds)
+    L = np.where(mask, T, 0.0)
+    Kp = sylv_lower(T - L, L, bounds)
+    for flags in (1, 2, 3):
+        for leaf in (4, 16, 48):
+            Kc = F._sylv_lower_c2(T - L, L, bounds, leaf=leaf, flags=flags)
+            assert np.linalg.norm(Kc - Kp) < 1e-12 * np.linalg.norm(Kp)
+            assert np.abs(np.where(mask, 0.0, Kc)).max() == 0.0
+    w, Qr, Tr, hist = F.eig32_refined_fast(A, sweeps=2)
+    assert hist[-1] < 1e-12
+    assert _matched(w, np.linalg.eigvals(A), np.linalg.norm(A, 2)) < 1e-11
+
+
+@pytest.mark.parametrize("mk", [_ginibre, _near_sym])
 @pytest.mark.parametrize("n", [120, 300])
 def test_two_sweeps_reach_fp64(mk, n):
     A = mk(n)
