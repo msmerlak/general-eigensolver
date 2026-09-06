@@ -35,9 +35,14 @@ run-sdc: sdc_bench
 	./sdc_bench 3
 
 clean:
-	rm -f bench sdc_bench sylv_lower.so
+	rm -f bench sdc_bench sylv_lower.so sylv_lower_par.so
 
 .PHONY: all run run-sdc clean
 
 sylv_lower.so: sylv_lower.c
 	$(CC) $(CFLAGS) -shared -fPIC -o $@ sylv_lower.c $(BLAS) $(LDFLAGS)
+
+# OpenMP-task variant (idea 4). A separate .so so the serial one stays
+# callable in the same process for interleaved races.
+sylv_lower_par.so: sylv_lower_par.c
+	$(CC) $(CFLAGS) -fopenmp -shared -fPIC -o $@ sylv_lower_par.c $(BLAS) $(LDFLAGS)
