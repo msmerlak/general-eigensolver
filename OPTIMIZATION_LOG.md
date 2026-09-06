@@ -343,7 +343,7 @@ the tail-exclusion path fires.
 | 23 | **Compiled implementation** (C + the same OpenBLAS): `csrc/purify_eigh.c` | **3.3×/4.3×/5.2× dsyevd at n=400/800/1600**, from Python's 4.2/5.3/6.7 — 1.3× is implementation, and the flop deficit is confirmed real. |
 | 24 | **Does the method transfer to non-symmetric A?** (user question) — splitter, split quality, ladder, economics | **architecture yes, splitter no.** Purification is real-line-only; sign replaces it. Split error scales with the oblique ||P||. Incumbent is 7x weaker — the bigger prize. |
 | 25 | **Race SDC-by-sign against dgeev** end to end; leaf sweep | **parity in op counts (88 vs 89 ge), 5.3x loss in wall.** Leaf lesson transfers (4x, shipped as default). The gap is one function: `matrix_sign`. |
-| 44 | **"Crack this: make a better eigensolver"** (user request) | Three levers tried, two refuted with mechanisms, one validated but unlanded. **Deflating the sign iteration**: promised 1.3–1.8× on the eigenvalues, capped at ~20% by the roundoff floor of X²−I (subspace error = floor·cond²/weight). **Impossibility bound**: sign-SDC cannot beat `xgeev` above n≈512 or `dgeev` at all — 8 Halley steps exceed 75% of `xgeev` at n=1024. **The lever that works**: fp32 `sgees` IS 1.7–2× faster than fp64 here (`refine_eig`'s docstring said otherwise — the #41 bug), and an **orthogonal Schur refinement with an exact Sylvester solve is quadratic on Ginibre** (1.4e-6 → 1.8e-11 → 9e-16). The IPT/SSJ "coupling over gap" shortcut diverges there. Shipped as `ssj.schur_refine`; **loses 0.35–0.60× in Python because the Sylvester is call-bound at 13–17 ge; the model says 1.1–1.4× in C.** Not robust at cond(V)=100. |
+| 44 | **"Crack this: make a better eigensolver"** (user request) | Three levers: two refuted with mechanisms, one **built, measured, and a narrow first**. Deflating the sign iteration promised 1.3–1.8× and is capped at ~20% by the roundoff floor of X²−I; with #42 that is an **impossibility bound for sign-SDC** (8 Halley steps > 75% of `xgeev` at n=1024). fp32 `sgees` IS 1.7–2× faster than fp64 (`refine_eig`'s docstring said otherwise — the #41 bug). **Orthogonal Schur refinement with an exact Sylvester solve is quadratic on Ginibre** (1.4e-6 → 1.8e-11 → 9e-16); the IPT/SSJ "coupling over gap" step diverges. The Sylvester had to go to C — `dtrsyl` runs at 0.16 GFLOP/s and OpenBLAS's `dtrsyl3` is slower still — with a hand-written leaf. **Measured: fp32 `sgees` + 2 sweeps beats `dgeev`-with-vectors 1.0–1.3× and `dgees` up to 1.2× on Ginibre n=250–1500 at fp64 accuracy — the campaign's first non-symmetric CPU win.** Loses to eigenvalues-only `dgeev` (0.6–0.8×); near-sym above n≈500 needs a third sweep. |
 | 43 | **Does SDC have non-speed value?** (user question) — measured, and found a defect while measuring | **`matrix_sign` had no stagnation test: `tol` is absolute but the reachable floor is set by cond(V)** (6e-13 at cond 1, 2.5e-9 at 1e3). On cond(V)≥100 it converged in 5–6 steps, spun 54 more, raised; `sdc_eigvals` then tried 12 more shifts into the same floor and fell back to `eigvals` — **10× slower than just calling dgeev, for a bit-identical answer.** Fixed. Then: **counting is 1.3–1.8× dgeev, partial spectra 1.0–1.3×, and the invariant subspace is 9 ORDERS better than the eigenvector route on a clustered spectrum (3.7e-14 vs 1.2e-02).** |
 | 42 | **The bracketed T4 run** (user ran it) | **the power-of-two worry is CLOSED on the incumbent: `xgeev` is flat** (5.7/5.4/5.2 and 1.9/1.9/1.8 ns/n³ across 250/256/264 and 500/512/520), so #36/#38's wins were real. **Halley confirmed exactly as predicted** — wins Ginibre 1.11×/1.25×/1.12×/1.11× at n=250–512 where Newton loses 0.70× at n=500; back-solved `inv/gemm` = 5.7 at n=512 against the stated 4.9 threshold. Two NEW size traps found: the **host** baseline carries dgeev's n=512 penalty (1.62–1.74×), and **cuBLAS gemm is 1.6–2.5× WORSE at n=1000 than at n=1024** — the mirror image of the CPU. SDC still loses at n≥1000. |
 | 41 | **Full optimize SDC** (user request, 14-agent workflow) | **the biggest win was a PACKAGING bug: numpy and scipy ship separate OpenBLAS pools and fight on 4 cores — 2.0×–6.1× end to end**, accuracy unchanged. My cost table was stale (inverse 5.35→3.90) and mis-sized two levers. **Protocol sizes were powers of two: dgeev takes an 88% cache penalty at n=512**, so SDC's "win" there was an artifact — off the trap it loses 1.35–1.54×. All five levers refuted or noise. |
@@ -3392,3 +3392,66 @@ docstring's sgeev number was a real measurement of the wrong configuration.
 nothing smaller has predicted one correctly yet.**
 
 191 tests pass.
+
+
+### #44 addendum — the Sylvester in C, and the first measured non-symmetric CPU win
+
+The Python race above lost 0.35–0.60× because the Sylvester solve was
+call-bound. Three attempts to fix it, in order:
+
+*OpenBLAS's `dtrsyl3`* (LAPACK 3.10's level-3 blocked Sylvester, reached via
+ctypes on the `scipy_dtrsyl3_64_` symbol): correct once the workspace query
+and a Fortran-order output buffer were right — `np.asfortranarray(C).copy()`
+returns a C-ordered array, which silently solved the transposed system with
+`info=0` — but **slower than the Python recursion: 26 gemm-equivalents at
+n=1000.** Not the answer.
+
+*The recursion in C with `dtrsyl` leaves* (`csrc/sylv_lower.c`, same
+`scipy_*_64_` linkage as the rest of `csrc`): agreement with Python to 6e-16,
+but **11.7 gemm-eq at n=1000 and flat from leaf 4 to 192.** Leaf size not
+mattering is the signature: `dtrsyl` calls `dlaln2` per element pair and runs
+at ~0.16 GFLOP/s, so the leaf work n²·leaf costs ~50 ms whether it is 4e6
+flops in 15,000 calls or 5e7 flops in 100.
+
+*A hand-written leaf* — block back-substitution with tight loops and ≤4×4
+direct solves, which is what `dtrsyl` does without its machinery: cost now
+falls with leaf size (2.8 gemm-eq at n=600 with leaf=8), agreement 1e-15.
+
+**The race, min of 3 interleaved, fp64 accuracy asserted on every row:**
+
+```
+    class     n   dgeev   dgees  dgeev+V   sgees    ours   resid    dlam  vs dgeev  vs dgees  vs dgeev+V
+  ginibre   250      44      61       92      35      75   8e-16   3e-15     0.58x     0.81x       1.22x
+  ginibre   500     184     300      331     202     248   9e-16   7e-15     0.74x     1.21x       1.34x
+  ginibre  1000     818    1063     1161     616    1050   1e-15   8e-15     0.78x     1.01x       1.11x
+  ginibre  1500    1625    2252     2603    1231    2545   1e-15   8e-15     0.64x     0.88x       1.02x
+ near-sym   250      31      44      102      32      56   1e-15   1e-14     0.55x     0.78x       1.82x
+ near-sym   500     132     247      263     189     228   6e-14   6e-12     0.58x     1.08x       1.16x
+ near-sym  1000     648     874      968     599     978   8e-11   2e-08     0.66x     0.89x       0.99x   not to spec
+ near-sym  1500    1432    1922     2690    1448    2631   8e-12   2e-10     0.54x     0.73x       1.02x   not to spec
+```
+
+**What is established.** For the problem `dgeev`-with-vectors and `dgees`
+solve — a full eigendecomposition or a Schur form — fp32 `sgees` plus two fp64
+orthogonal sweeps is **faster at every Ginibre size from 250 to 1500 (1.02×–
+1.34× vs `dgeev`+V) and at 500–1000 vs `dgees`**, with residual 1e-15 and
+eigenvalues within 8e-15. That is the first non-symmetric CPU win in this
+repository. For eigenvalues only, `dgeev` skips the Schur vectors and wins
+0.55×–0.78×: a Schur-form method is structurally the wrong tool there.
+
+**What is not.** Two sweeps are not enough for near-symmetric input above
+n≈500 (residual 8e-11, eigenvalues 2e-8) — the sweep count, or a trust region
+on K, has to adapt to non-normality, and #44's cond(V)=100 divergence is the
+same problem further along. The box ran at load 0.9 during the final race, so
+absolute times are ~1.5–2× what earlier quiet runs gave; the interleaved ratios
+are the honest numbers and the win is narrow enough that a quiet re-run would
+be worth having.
+
+**Twentieth measurement lesson.** Three "faster kernels" in a row measured
+worse than the slow reference — `dtrsyl3`, then the C port with LAPACK
+leaves — because each was faster *per call* and the cost was *per flop* at a
+rate no one had measured. The winning change was writing the innermost 40
+lines by hand. The unit that mattered was GFLOP/s of the leaf, and it was
+0.16.
+
+192 tests pass.

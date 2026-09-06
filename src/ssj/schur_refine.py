@@ -39,16 +39,24 @@ Four things that each cost a failed run to learn (all measured):
     Measured: 1.6e-3 -> 1.6e-3 -> 2.1e-3 -> 2.4e-3. The full triangular
     Sylvester solve is not optional on non-normal input.
 
-WHERE IT STANDS. fp32 sgees is 1.66x-2.0x faster than dgees on this box
-(#44 re-measured this; `refine_eig`'s docstring recorded the opposite under
-the #41 packaging bug). The refinement budget to beat dgeev is therefore ~33
-gemm-equivalents, and two sweeps need ~9 gemms plus two Sylvester solves. In
-this Python implementation the recursive Sylvester costs 13-17 gemm-eq at
-n=1000 -- ~90% call overhead over n^3/3 flops -- so the whole solver LOSES,
-0.35x-0.60x of dgeev. With the same recursion in C at gemm rate the model
-says 1.1x dgeev (eigenvalues), 1.3x dgees, 1.4x dgeev with vectors. That is
-the first non-symmetric CPU architecture in this repository whose model beats
-LAPACK; it is not yet a measured win.
+WHERE IT STANDS (OPTIMIZATION_LOG #44 and addendum). fp32 sgees is
+1.66x-2.0x faster than dgees on this box (`refine_eig`'s docstring recorded
+the opposite under the #41 packaging bug). The Sylvester solve is the whole
+budget, and it had to go to C: the Python recursion is call-bound at 13-17
+gemm-eq (n=1000); LAPACK's dtrsyl runs at ~0.16 GFLOP/s so the leaf work
+dominates at EVERY leaf size, and OpenBLAS's level-3 dtrsyl3 measured slower
+still. csrc/sylv_lower.c is the same recursion with a hand-written leaf
+(`make -C csrc sylv_lower.so`; loaded via ctypes if present, else the Python
+reference runs). Measured, min of 3 interleaved, fp64 accuracy asserted:
+
+    Ginibre     vs dgeev+vectors   1.22x / 1.34x / 1.11x / 1.02x   n=250..1500
+                vs dgees           0.81x / 1.21x / 1.01x / 0.88x
+                vs dgeev (values)  0.58x / 0.74x / 0.78x / 0.64x
+
+The first non-symmetric CPU win in this repository, for the problem dgeev+V
+and dgees solve. For eigenvalues only, dgeev skips the Schur vectors and a
+Schur-form method is structurally the wrong tool. Two sweeps are not enough
+for near-symmetric input above n~500 (residual 8e-11); see below.
 
 NOT YET ROBUST ON HIGHLY NON-NORMAL INPUT. Schur vectors are 1/sep-sensitive,
 and for cond(V) = 100 the fp32 vectors sit 0.1 away from the fp64 ones despite
@@ -62,10 +70,52 @@ import numpy as np
 import scipy.linalg as sla
 from scipy.linalg import lapack
 
-__all__ = ["eig32_refined", "refine_schur", "block_bounds", "sylv_lower"]
+__all__ = ["eig32_refined", "refine_schur", "block_bounds", "sylv_lower",
+           "HAVE_C"]
 
 _dtrsyl = lapack.dtrsyl
 LEAF = 48
+
+# ---------------------------------------------------------------------------
+# The same recursion in C (csrc/sylv_lower.c, `make -C csrc sylv_lower.so`),
+# linked against NumPy's own OpenBLAS. Loaded if present; the Python recursion
+# below is the fallback and the reference.
+import ctypes as _ct
+import os as _os
+
+_lib = None
+_so = _os.path.join(_os.path.dirname(_os.path.dirname(_os.path.dirname(
+    _os.path.abspath(__file__)))), "csrc", "sylv_lower.so")
+if _os.path.exists(_so):
+    try:
+        _lib = _ct.CDLL(_so)
+        _lib.sylv_lower_c.restype = _ct.c_int64
+        _lib.sylv_lower_c.argtypes = [
+            _ct.c_int64, _ct.c_void_p, _ct.c_void_p, _ct.c_int64,
+            _ct.c_void_p, _ct.c_int64, _ct.c_void_p]
+    except OSError:                      # pragma: no cover
+        _lib = None
+HAVE_C = _lib is not None
+
+
+C_LEAF = 8      # measured: cost falls monotonically with the leaf size once the
+                # leaf solver is the hand-written one (2.8 gemm-eq at n=600)
+
+
+def _sylv_lower_c(T_up, L, bounds, mask=None, leaf=None):
+    """C path. L must be zero outside the block-strictly-lower part; the C
+    code writes only that part, so -L doubles as the output buffer."""
+    n = T_up.shape[0]
+    Tf = np.asfortranarray(T_up, dtype=np.float64)
+    K = np.array(-L, dtype=np.float64, order="F")
+    bd = np.ascontiguousarray(bounds, dtype=np.int64)
+    W = np.empty((n, n), dtype=np.float64, order="F")
+    err = _lib.sylv_lower_c(n, Tf.ctypes.data, bd.ctypes.data, len(bd) - 1,
+                            K.ctypes.data, C_LEAF if leaf is None else leaf,
+                            W.ctypes.data)
+    if err:
+        raise np.linalg.LinAlgError(f"sylv_lower_c error {err}")
+    return K
 
 
 def block_bounds(T, tol=0.0):
@@ -160,7 +210,9 @@ def refine_schur(A, Q, bounds, sweeps=2, count=None):
         hist.append(np.linalg.norm(L) / nrm)
         if count is not None:
             count["gemm"] += 2
-        K = sylv_lower(np.where(mask, 0.0, T), L, bounds)
+        T_up = T - L
+        K = (_sylv_lower_c(T_up, L, bounds) if HAVE_C
+             else sylv_lower(T_up, L, bounds))
         if count is not None:
             count["sylv"] += 1
         Q = polar_ns(Q @ (eye + (K - K.T)))

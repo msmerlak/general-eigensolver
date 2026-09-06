@@ -58,6 +58,26 @@ def test_sylv_lower_against_dense_solve():
     assert np.linalg.norm(K - Kb) < 1e-12 * max(1.0, np.linalg.norm(Kb))
 
 
+def test_c_path_matches_python():
+    import ssj.schur_refine as S
+    if not S.HAVE_C:
+        pytest.skip("csrc/sylv_lower.so not built")
+    n = 200
+    A = _ginibre(n, s=5)
+    T32, Q32 = sla.schur(A.astype(np.float32))
+    bounds = block_bounds(T32)
+    Q = Q32.astype(float)
+    T = Q.T @ A @ Q
+    mask = _lower_mask(n, bounds)
+    L = np.where(mask, T, 0.0)
+    Kp = sylv_lower(T - L, L, bounds)
+    for leaf in (4, 8, 32):
+        Kc = S._sylv_lower_c(T - L, L, bounds, leaf=leaf)
+        assert np.linalg.norm(Kc - Kp) < 1e-12 * np.linalg.norm(Kp)
+        # nothing written outside the block-strictly-lower part
+        assert np.abs(np.where(mask, 0.0, Kc)).max() == 0.0
+
+
 @pytest.mark.parametrize("mk", [_ginibre, _near_sym])
 @pytest.mark.parametrize("n", [120, 300])
 def test_two_sweeps_reach_fp64(mk, n):

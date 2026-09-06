@@ -8,3 +8,6 @@ dist/
 # compiled benchmarks (csrc/Makefile)
 csrc/bench
 csrc/sdc_bench
+
+# built shared libraries (make -C csrc sylv_lower.so)
+csrc/*.so

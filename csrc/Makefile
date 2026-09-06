@@ -35,6 +35,9 @@ run-sdc: sdc_bench
 	./sdc_bench 3
 
 clean:
-	rm -f bench sdc_bench
+	rm -f bench sdc_bench sylv_lower.so
 
 .PHONY: all run run-sdc clean
+
+sylv_lower.so: sylv_lower.c
+	$(CC) $(CFLAGS) -shared -fPIC -o $@ sylv_lower.c $(BLAS) $(LDFLAGS)
