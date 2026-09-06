@@ -343,6 +343,7 @@ the tail-exclusion path fires.
 | 23 | **Compiled implementation** (C + the same OpenBLAS): `csrc/purify_eigh.c` | **3.3×/4.3×/5.2× dsyevd at n=400/800/1600**, from Python's 4.2/5.3/6.7 — 1.3× is implementation, and the flop deficit is confirmed real. |
 | 24 | **Does the method transfer to non-symmetric A?** (user question) — splitter, split quality, ladder, economics | **architecture yes, splitter no.** Purification is real-line-only; sign replaces it. Split error scales with the oblique ||P||. Incumbent is 7x weaker — the bigger prize. |
 | 25 | **Race SDC-by-sign against dgeev** end to end; leaf sweep | **parity in op counts (88 vs 89 ge), 5.3x loss in wall.** Leaf lesson transfers (4x, shipped as default). The gap is one function: `matrix_sign`. |
+| 46 | **"Fan out 5 ideas to improve the algo"** (user request; 5 explorers in worktrees, serial load-checked races, adversarial verifiers) | **Landed, opt-in: adaptive sweeps** (fixes near-sym n=1000, 8.2e-11→1.4e-14 for 1.13×; verifier found its exit test did not imply the eigenvalue spec → `tol=1e-14`), **faster Sylvester kernel** (1.36×/1.20×/1.14×, agreement 1e-15), **non-orthogonal eigenvalues path** (3.83 vs 9 gemm-eq, 1.14×/1.19× at n=500/1000, accuracy equal on every class), **task-parallel Sylvester** (1.58×/1.56×/1.34× on the kernel once OpenBLAS's 100 ms post-gemm spin-wait is disabled; end to end 0.87–0.99×). **Refuted**: trust region on K (K sits at adjacent near-degenerate pairs, no step length helps; merging those pairs into 2×2 blocks rescues cond=1e2 n=600, not cond=1e3); Hessenberg inverse iteration as a solver (coarse phase 0.91× dgeev — but the verifier overturned its "memory floor": a storage-free Hyman recurrence does 2 steps in 2 gemm-eq; ceiling 1.15–1.3×, one measurement away). **Two of my own race results were contaminated** and caught by verifiers. |
 | 45 | **"Look for breakthrough optimizations"** (user request) | Four candidates measured, none a breakthrough on this hardware, and the reasons are now quantitative. **Global Schur sweeps**: refuted — from identity, random, fp32-Hessenberg or 5 RQ steps, a trust-region sweep makes no progress in 60 sweeps (0.70→0.69); the sweep is a refiner with a ~1e-1 basin that needs the eigenvalue pairing fixed. **One sweep + O(n²) diagonal correction** `(UK−KU)_II`: shipped as `eigvals32_refined`, equals two sweeps (4.5e-15 vs 4.7e-15) at 5 fewer gemms; dropping the `(KU)_II` term leaves 1.7e-10. **The CPU floor**: fp32 `sgees` is 0.75–0.85× of `dgeev` by itself, so eigenvalues-only can never win (measured 0.55–0.84×). **The T4 ceiling**: fp64 gemm at 223 GFLOPS means one refinement ladder pair (4 fp64 gemms) costs 0.75× of `syevd` at n=2048 — no coarse solve, however cheap, can beat cuSOLVER by more than ~1.2× at fp64 accuracy. The remaining opening is non-symmetric on GPU (`xgeev` at 48–197 gemm-eq), needing a device real-Schur coarse and a device Sylvester. |
 | 44 | **"Crack this: make a better eigensolver"** (user request) | Three levers: two refuted with mechanisms, one **built, measured, and a narrow first**. Deflating the sign iteration promised 1.3–1.8× and is capped at ~20% by the roundoff floor of X²−I; with #42 that is an **impossibility bound for sign-SDC** (8 Halley steps > 75% of `xgeev` at n=1024). fp32 `sgees` IS 1.7–2× faster than fp64 (`refine_eig`'s docstring said otherwise — the #41 bug). **Orthogonal Schur refinement with an exact Sylvester solve is quadratic on Ginibre** (1.4e-6 → 1.8e-11 → 9e-16); the IPT/SSJ "coupling over gap" step diverges. The Sylvester had to go to C — `dtrsyl` runs at 0.16 GFLOP/s and OpenBLAS's `dtrsyl3` is slower still — with a hand-written leaf. **Measured: fp32 `sgees` + 2 sweeps beats `dgeev`-with-vectors 1.0–1.3× and `dgees` up to 1.2× on Ginibre n=250–1500 at fp64 accuracy — the campaign's first non-symmetric CPU win.** Loses to eigenvalues-only `dgeev` (0.6–0.8×); near-sym above n≈500 needs a third sweep. |
 | 43 | **Does SDC have non-speed value?** (user question) — measured, and found a defect while measuring | **`matrix_sign` had no stagnation test: `tol` is absolute but the reachable floor is set by cond(V)** (6e-13 at cond 1, 2.5e-9 at 1e3). On cond(V)≥100 it converged in 5–6 steps, spun 54 more, raised; `sdc_eigvals` then tried 12 more shifts into the same floor and fell back to `eigvals` — **10× slower than just calling dgeev, for a bit-identical answer.** Fixed. Then: **counting is 1.3–1.8× dgeev, partial spectra 1.0–1.3×, and the invariant subspace is 9 ORDERS better than the eigenvector route on a clustered spectrum (3.7e-14 vs 1.2e-02).** |
@@ -3589,3 +3590,188 @@ only): dtrsm 0.78, dgetrf 0.78, dgetrs 1.4 gemm-eq — so the 3.83 paper count i
 462+86+88 = 636 ms, candidate 462+48+88 = 598 ms, i.e. ~0.94× → ~1.09× of
 `dgeev`. NOT RACED: the box carried three other explorers (loadavg 19.6) for
 the whole session. `bench_nonorth_race.py` is the self-contained race.
+
+
+---
+
+## #46 — "Fan out 5 ideas to improve the algo"
+
+Five explorers, each in its own worktree, each told to report load-immune
+metrics and hand a race script to a referee; timing strictly one run at a
+time at checked load; then one adversarial verifier per idea, told to attack
+the negative results as hard as the positive ones. The verifiers earned their
+keep: they found a defect in a landed candidate, overturned one refutation's
+reasoning, and caught a contamination in my own referee race.
+
+### 1. Adaptive sweep count + trust region on K — split verdict, landed in part
+
+*Adaptive sweeps: promising, landed* (`ssj.schur_refine_adaptive`). Where two
+sweeps suffice the candidate does exactly two, with Q bit-identical to the
+shipped path (asserted in a test, op counts `{gemm:14, sylv:2}` both). Where
+they do not:
+
+```
+  near-sym n=1000    baseline (2 sw)   8.2e-11 resid  2.4e-08 eig   OUT OF SPEC (#44)
+                     adaptive (3 sw)   1.4e-14        4.1e-12       1.13x the time
+  planted cond=1e2 n=300  baseline 1.8e-08  →  adaptive 4 sweeps 6.6e-16
+```
+
+**The verifier found a real defect.** The exit test was `resid < 1e-12`, but
+on near-symmetric input the eigenvalue error is 100–450× the residual (first
+order in L), and five n≤300 cases (k ∈ {0.02, 0.1, 0.2}) declared convergence
+at two sweeps with eigenvalue errors of 1.6e-11..7.3e-11. `tol=1e-14` catches
+all five (1e-13 misses two); default changed, regression test added. The
+race's six rows sat either far above or far below 1e-12 and never saw it.
+
+*Trust region: refuted, with the mechanism of the batch.* Neither damping
+(τ ∈ {0.05, 0.2, 1}) nor singular-value capping rescues planted cond(V)=1e2
+n=600 or cond=1e3: the best any variant reaches after 8 sweeps is the fp32
+starting residual. K's largest entries sit at diagonal positions whose gap is
+1e-6..1e-4 — near-degenerate real pairs of the planted spectrum itself —
+with K ≈ L·‖T‖/gap = O(0.1); the neglected O(‖K‖²‖A‖) exceeds ‖L‖, so a
+damped step needs s < ‖L‖/(‖K‖²‖A‖) ≈ 1e-5 to make progress, which is
+stagnation. The fp32 start is 4–5 orders outside the Newton basin sep/‖A‖;
+no step length fixes a basin. The verifier tested the structural cure the
+mechanism points at — merge the offending *adjacent* pairs into 2×2 blocks in
+`bounds` so the Sylvester never divides by that gap — and **it works on
+cond=1e2 n=600** (12 merged pairs, 7 sweeps to 1.4e-15, eigenvalues 1.6e-15)
+but **not on cond=1e3**, where the dominant pairs are non-adjacent and need an
+`strexc`-style reorder first. Divergence detection + `dgees` fallback is
+correct (exact results after one wasted sweep) and ships with the module.
+
+### 2. The Sylvester kernel — promising, landed
+
+`ssj.schur_refine_fast` + `csrc/sylv_lower2.c`. Profile of the shipped kernel
+at n=1000: leaf solves 58% of C time at 0.4 GFLOP/s — a *per-block-pair* cost
+(~150 ns of generic 4×4 elimination, 132k pairs; Ginibre is 95% 2×2 blocks),
+which is why leaf size never moved it; the recursion's small gemms 43 GF/s;
+half of the restricted-update gemm flops thrown away above the block-lower
+part. Fixes: a left-looking leaf with specialised 1×1/2×1/4×4 pivoted solves,
+and block-lower-only restricted updates. Referee race (load 1.9–2.7):
+
+```
+     n   kernel cand/base   end-to-end cand/base   agree     dlam
+   250        1.36x               0.81x            1.3e-15   3.0e-15
+   500        1.20x               1.05x            7.7e-16   6.9e-15
+  1000        1.14x               1.08x            1.3e-15   8.0e-15
+```
+
+Verifier: agreement ~1e-15 in every flag/leaf configuration on Ginibre,
+near-symmetric and pure-1×1 planted input; a sentinel test (K = 1e30 outside
+the mask, W = NaN) shows nothing outside the block-lower part is written *or
+read*; backward-stable on 2000 near-degenerate 2×2 pairs down to gap zero.
+One fair note: the n=250 figure bundles the leaf retune (8 → 16) with the new
+code. The mechanism the explorer named — the kernel is single-core-bound while
+the gemm-equivalent unit is 4-threaded — is what idea 4 exploits.
+
+### 3. Eigenvalues-only in a non-orthogonal chart — promising, landed
+
+`ssj.schur_refine_nonorth.eigvals32_nonorth`. For eigenvalues the similarity
+need not be orthogonal: with K block-strictly-lower, (I+K)⁻¹T(I+K) is exact,
+its lower part is O(K²) (measured ‖L₁‖/(‖K‖²‖T‖) = 0–0.2), and I+K is
+unit-lower with cond 1+O(‖K‖) (1.000024 at ‖K‖=2e-5). So one `trsm` replaces
+the polar and QᵀAQ — 3.83 gemm-eq per solve instead of 9 — with an LU start
+T₀ = Q₃₂⁻¹AQ₃₂ (the once-polished Q₃₂ start is out of spec on Ginibre and
+near-sym: Qᵀ is a similarity only to the polar's residual defect).
+
+```
+     class     n   dgeev  shipped  nonorth   err_ship   err_non   non/ship  non/dgeev
+   ginibre   250      39       89      109    3.1e-15   3.0e-15     0.81x     0.35x
+   ginibre   500     174      307      269    7.2e-15   6.3e-15     1.14x     0.65x
+   ginibre  1000     782     1063      895    8.3e-15   1.1e-14     1.19x     0.87x
+  near-sym   250      35       44       43    6.8e-14   1.3e-14     1.02x     0.83x
+  near-sym   500     140      306      304    7.0e-12   6.4e-12     1.01x     0.46x
+```
+
+Accuracy equal or better on every class including planted cond(V)=1e2 and
+1e3; no LAPACK fallback (eigenvalues differ from numpy's at 1e-15). Still
+0.35–0.87× of eigenvalues-only `dgeev`: the `sgees` floor of #45 is
+untouched. A landing risk the verifier flagged: the ctypes path finds numpy's
+OpenBLAS by hardcoded globs and silently falls back to scipy's second pool
+elsewhere (19 gemm-eq for a 0.5 gemm-eq `trsm`, measured). It inherits the
+#44 near-sym n=1000 defect, which idea 1's third sweep fixes — they compose.
+
+### 4. Task-parallel Sylvester — refuted, then un-refuted by the verifier
+
+`csrc/sylv_lower_par.c` (OpenMP tasks: K11 ∥ K22 in the restricted recursion,
+X11 ∥ X22 in a 2×2-grid split of the standard Sylvester; OpenBLAS pinned to 1
+thread inside the call). My referee race at load 0.03 read **slower at every
+n**: par/serial4 0.17×/0.45×/0.79×, end to end 0.54–0.93×. The explorer's
+claim that a 1-thread BLAS was 25× faster than 4 threads was an
+oversubscription artefact (serial4 ≈ serial1 at quiet load; this OpenBLAS
+does not multithread gemms below ~110³).
+
+**The verifier showed my race was contaminated.** After any multithreaded
+gemm, OpenBLAS's three worker threads busy-spin for ~100 ms (thread_timeout
+= 2²⁸ cycles; `strace` shows zero `sched_yield`). The race ordered every rep
+as `X@X → serial4 → serial1 → par`, so `par` always ran against three
+CPU-bound spinners plus four OpenMP threads on four cores — inside the spin
+window entirely at n≤500. Scheduler counters: OMP threads' run-queue wait 0 ms
+settled vs 68–86 ms in race order. Re-raced with `OPENBLAS_THREAD_TIMEOUT=4`:
+
+```
+     n   gemm  serial4  serial1    par  par/ser4  par/ser1  |  e2e serial   par   ser/par
+   250    0.3      2.9      3.1    1.8    1.58x     1.71x   |       57.0   65.8    0.87x
+   500    1.5     11.6     12.1    7.5    1.56x     1.63x   |      241.6  252.0    0.96x
+  1000   14.6     56.9     65.2   42.3    1.34x     1.54x   |     1032.3 1043.0    0.99x
+```
+
+**A real 1.3–1.6× on the kernel, and nothing end to end** — the Sylvester is
+35–50% of a sweep, and in `eig32_refined` every Sylvester follows a
+multithreaded gemm, so production hits the same spinners unless the timeout
+ships with the code. Landed as an opt-in module with that caveat; the DAG's
+ceiling as built is ~2× vs serial1 (the two top-level 500³ gemms run
+single-threaded), more if they are split into panel tasks. Leaving the BLAS
+pool multithreaded inside tasks is refuted outright (spinners 350–580 ms CPU
+per call).
+
+### 5. Eigenvalues without Schur vectors (Hessenberg inverse iteration) — refuted, reasoning corrected
+
+`csrc/hess_solve.c`, `ssj.hess_eigvals`: fp32 `sgeev` values-only → fp64
+`dgehrd` → two-sided inverse iteration per eigenvalue with an O(n²)
+Hessenberg LU. Accuracy is not the problem: two steps reach 2.7e-15..1.5e-14
+with zero duplicates on Ginibre/near-sym 250/500 (one step leaves 1e-9..8e-7;
+at near-sym n=1000 four stragglers need a third). The explorer's two kills:
+(1) `sgeev` values-only is only 7–20% cheaper than `sgees` — the fp32 QR
+iteration is the cost, not the Schur vectors — so with `dgehrd` the coarse
+phase is 0.88–0.91× of `dgeev` before any refinement; (2) the refinement is
+12n³ flops (6 gemm-eq, the whole budget) and memory-bound at 0.43 flop/byte
+because each shift stores and re-reads its own O(n²) factor U.
+
+**The verifier overturned kill (2).** Storing U is an implementation choice
+forced only by an arbitrary start vector. With b=e₁ (Hyman's recurrence) the
+solves are single passes over H with nothing stored, 4n² flops per complex
+shift-step instead of 12n², and a partial-fraction identity carries the
+improved vector between steps for O(n): **2 steps in 4n³ = 2 gemm-eq, not
+6**, verified to 4e-15..8e-15 with zero duplicates at n=250..1000 — and it is
+a multi-shift Hessenberg solve, level-3-blockable at ~6 flop/byte. Kill (1)
+stands but leaves `sgehrd` inside `sgeev` redundant with `dgehrd`; `shseqr` on
+fp32(H₆₄) gives estimates of equal quality (verified) and scipy does not
+expose it. Corrected ceiling: **1.15–1.3× on eigenvalues-only**, the one
+problem still lost — gated on a single quiet measurement, `shseqr` on fp32(H)
+vs `sgeev` at n=1000. Not shipped; the exponent bookkeeping the Krylov
+recurrence needs (x reaches 1e197 at n=500) and the blocked kernel are both
+unwritten.
+
+### What landed, what did not
+
+Landed on the branch as opt-in modules, defaults unchanged, 208 tests:
+`schur_refine_adaptive` (with `tol=1e-14`), `schur_refine_fast` +
+`sylv_lower2.c`, `schur_refine_nonorth`, `schur_refine_par` +
+`sylv_lower_par.c`. Not landed: the trust region (refuted), the Hessenberg
+solver (ceiling gated on a measurement), the adjacent-pair merge (works at
+cond=1e2, incomplete at cond=1e3).
+
+**Twenty-second measurement lesson, and it is about the referee.** Two of
+this attempt's race results were wrong and both were caught only because the
+negative results were verified as adversarially as the positive ones: a
+1-thread "25× win" that was oversubscription, and a "slower at every n" that
+was OpenBLAS's post-gemm spin-wait sitting on the cores the candidate needed.
+The second one was *my* race, at load 0.03, with accuracy asserted — every
+rule this log has accumulated, satisfied, and still contaminated by a 100 ms
+spinner the rules did not know about. The kernel that follows a gemm inherits
+the gemm's threads for a tenth of a second; interleaving does not save you.
+
+The verifiers' three corrections — the exit-criterion defect, the storage-free
+recurrence, the spin-wait — each came from an agent told that "refuted" was
+the default answer. That posture found more than the five explorers did.
