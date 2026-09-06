@@ -3775,3 +3775,23 @@ the gemm's threads for a tenth of a second; interleaving does not save you.
 The verifiers' three corrections — the exit-criterion defect, the storage-free
 recurrence, the spin-wait — each came from an agent told that "refuted" was
 the default answer. That posture found more than the five explorers did.
+
+### #46 addendum — does the shipped solver suffer the spin-wait too? No; and the timeout is a trade-off
+
+Two processes, alternated twice, load 1.1–2.7 (another tenant), accuracy
+asserted on every row:
+
+```
+                    eig32_refined              dgeev+V               serial Sylvester
+     n         default      timeout=4      default    timeout=4    after-gemm  settled
+   250       80 /  62      61 /  59       54 / 48     57 /  61      2.9   /  2.5
+   500      338 / 358     278 / 274      264 / 262    313 / 299     12.6  / 12.2
+  1000     1007 / 1015   1071 / 1121    1064 / 1128  1368 / 1325    55.3  / 54.8
+```
+
+The shipped serial Sylvester is untouched by the spinners: it needs one core
+and they occupy the other three. Only the OpenMP variant, which needs all
+four, collided with them. `OPENBLAS_THREAD_TIMEOUT=4` is a trade-off, not a
+fix: ~1.25× on `eig32_refined` at n=500 (gemms alternating with
+single-threaded phases), 0.92× at n=1000 and **0.82× on LAPACK's own `dgeev`**
+there, where every small BLAS call pays a thread wake-up. Not a default.
