@@ -41,3 +41,6 @@ clean:
 
 sylv_lower.so: sylv_lower.c
 	$(CC) $(CFLAGS) -shared -fPIC -o $@ sylv_lower.c $(BLAS) $(LDFLAGS)
+
+sylv_lower2.so: sylv_lower2.c
+	$(CC) $(CFLAGS) -shared -fPIC -o $@ sylv_lower2.c $(BLAS) $(LDFLAGS)
