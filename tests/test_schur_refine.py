@@ -92,6 +92,18 @@ def test_two_sweeps_reach_fp64(mk, n):
     assert np.linalg.norm(Q @ T @ Q.T - A, "fro") < 1e-12 * np.linalg.norm(A, "fro")
 
 
+@pytest.mark.parametrize("n", [120, 300])
+def test_eigvals_one_sweep_plus_correction_matches_two_sweeps(n):
+    from ssj.schur_refine import eigvals32_refined
+    A = _ginibre(n, s=3)
+    nrm = np.linalg.norm(A, 2)
+    wref = np.linalg.eigvals(A)
+    w1 = eigvals32_refined(A)
+    w2, _, _, _ = eig32_refined(A, sweeps=2)
+    assert _matched(w1, wref, nrm) < 1e-13
+    assert _matched(w1, w2, nrm) < 1e-13
+
+
 def test_quadratic_per_sweep_on_ginibre():
     A = _ginibre(200)
     _, _, _, hist = eig32_refined(A, sweeps=2)

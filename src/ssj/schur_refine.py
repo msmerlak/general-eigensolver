@@ -70,8 +70,8 @@ import numpy as np
 import scipy.linalg as sla
 from scipy.linalg import lapack
 
-__all__ = ["eig32_refined", "refine_schur", "block_bounds", "sylv_lower",
-           "HAVE_C"]
+__all__ = ["eig32_refined", "eigvals32_refined", "refine_schur",
+           "block_bounds", "sylv_lower", "HAVE_C"]
 
 _dtrsyl = lapack.dtrsyl
 LEAF = 48
@@ -229,6 +229,73 @@ def schur_eigvals(T, bounds):
     w = np.empty(T.shape[0], dtype=complex)
     for a, b in zip(bounds[:-1], bounds[1:]):
         w[a:b] = T[a, a] if b - a == 1 else np.linalg.eigvals(T[a:b, a:b])
+    return w
+
+
+def eigvals32_refined(A, count=None):
+    """Eigenvalues only: fp32 sgees, ONE fp64 sweep, then an O(n^2) correction
+    in place of the second sweep.
+
+    After one sweep the lower residual L is ~1e-11 but the diagonal blocks'
+    eigenvalues are still off by ~1e-10, first order in L. The second sweep
+    exists to remove that -- and it does so through a similarity whose effect
+    on the DIAGONAL BLOCKS is known in closed form from the Sylvester solution
+    K it computes anyway:
+
+        (I+K)^-1 T (I+K) = T + [T, K] + O(K^2),
+        [T, K]_II = (U K)_II - (K U)_II,     U = T - L (the block-upper part)
+
+    and the lower part of that matrix is O(K^2). So the eigenvalues of the
+    corrected blocks T_II + (UK - KU)_II are A's to O(K^2) ~ 1e-18, with no
+    Q update, no polar, no final Q^T A Q: the second Sylvester solve plus n
+    block-row dot products replaces five gemms. Measured against the two-
+    sweep path: 4.5e-15 vs 4.7e-15 (Ginibre 300), 8.4e-15 vs 7.9e-15 (1000).
+    Both commutator terms are required -- dropping (KU)_II, which is NOT zero
+    because U_JI for J<I is the upper part, leaves the error at 1.7e-10.
+    """
+    A = np.asarray(A, dtype=np.float64)
+    n = A.shape[0]
+    eye = np.eye(n)
+    T32, Q32 = sla.schur(A.astype(np.float32))
+    bounds = block_bounds(T32)
+    mask = _lower_mask(n, bounds)
+    Q = Q32.astype(np.float64)
+    Q = Q @ (1.5 * eye - 0.5 * (Q.T @ Q))
+    T = Q.T @ (A @ Q)
+    L = np.where(mask, T, 0.0)
+    K = _sylv_lower_c(T - L, L, bounds) if HAVE_C else sylv_lower(T - L, L, bounds)
+    Q = Q @ (eye + (K - K.T))
+    Q = Q @ (1.5 * eye - 0.5 * (Q.T @ Q))
+    T = Q.T @ (A @ Q)
+    L = np.where(mask, T, 0.0)
+    U = T - L
+    K = _sylv_lower_c(U, L, bounds) if HAVE_C else sylv_lower(U, L, bounds)
+    if count is not None:
+        count["gemm"] += 9
+        count["sylv"] += 2
+    # Block-diagonal of (U K - K U), vectorized: the 1x1 blocks are a single
+    # einsum; the 2x2 blocks are gathered and done as one batched einsum. A
+    # per-block Python loop measured ~700 tiny matmuls per call and ate the
+    # five gemms this path saves.
+    bd = np.asarray(bounds)
+    sizes = bd[1:] - bd[:-1]
+    s1 = bd[:-1][sizes == 1]
+    s2 = bd[:-1][sizes == 2]
+    w = np.empty(n, dtype=complex)
+    if len(s1):
+        d1 = (np.einsum("in,ni->i", U[s1, :], K[:, s1])
+              - np.einsum("in,ni->i", K[s1, :], U[:, s1]))
+        w[s1] = T[s1, s1] + d1
+    if len(s2):
+        r2 = np.stack([s2, s2 + 1], axis=1).ravel()            # rows of all 2x2
+        U2, K2 = U[r2, :].reshape(-1, 2, n), K[r2, :].reshape(-1, 2, n)
+        Uc, Kc = U[:, r2].reshape(n, -1, 2), K[:, r2].reshape(n, -1, 2)
+        blk = (T[r2][:, r2].reshape(-1, 2, len(s2), 2)
+               [np.arange(len(s2)), :, np.arange(len(s2)), :]
+               + np.einsum("bin,nbj->bij", U2, Kc)
+               - np.einsum("bin,nbj->bij", K2, Uc))
+        ev = np.linalg.eigvals(blk)                              # batched 2x2
+        w[r2] = ev.ravel()
     return w
 
 

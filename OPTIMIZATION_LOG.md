@@ -343,6 +343,7 @@ the tail-exclusion path fires.
 | 23 | **Compiled implementation** (C + the same OpenBLAS): `csrc/purify_eigh.c` | **3.3×/4.3×/5.2× dsyevd at n=400/800/1600**, from Python's 4.2/5.3/6.7 — 1.3× is implementation, and the flop deficit is confirmed real. |
 | 24 | **Does the method transfer to non-symmetric A?** (user question) — splitter, split quality, ladder, economics | **architecture yes, splitter no.** Purification is real-line-only; sign replaces it. Split error scales with the oblique ||P||. Incumbent is 7x weaker — the bigger prize. |
 | 25 | **Race SDC-by-sign against dgeev** end to end; leaf sweep | **parity in op counts (88 vs 89 ge), 5.3x loss in wall.** Leaf lesson transfers (4x, shipped as default). The gap is one function: `matrix_sign`. |
+| 45 | **"Look for breakthrough optimizations"** (user request) | Four candidates measured, none a breakthrough on this hardware, and the reasons are now quantitative. **Global Schur sweeps**: refuted — from identity, random, fp32-Hessenberg or 5 RQ steps, a trust-region sweep makes no progress in 60 sweeps (0.70→0.69); the sweep is a refiner with a ~1e-1 basin that needs the eigenvalue pairing fixed. **One sweep + O(n²) diagonal correction** `(UK−KU)_II`: shipped as `eigvals32_refined`, equals two sweeps (4.5e-15 vs 4.7e-15) at 5 fewer gemms; dropping the `(KU)_II` term leaves 1.7e-10. **The CPU floor**: fp32 `sgees` is 0.75–0.85× of `dgeev` by itself, so eigenvalues-only can never win (measured 0.55–0.84×). **The T4 ceiling**: fp64 gemm at 223 GFLOPS means one refinement ladder pair (4 fp64 gemms) costs 0.75× of `syevd` at n=2048 — no coarse solve, however cheap, can beat cuSOLVER by more than ~1.2× at fp64 accuracy. The remaining opening is non-symmetric on GPU (`xgeev` at 48–197 gemm-eq), needing a device real-Schur coarse and a device Sylvester. |
 | 44 | **"Crack this: make a better eigensolver"** (user request) | Three levers: two refuted with mechanisms, one **built, measured, and a narrow first**. Deflating the sign iteration promised 1.3–1.8× and is capped at ~20% by the roundoff floor of X²−I; with #42 that is an **impossibility bound for sign-SDC** (8 Halley steps > 75% of `xgeev` at n=1024). fp32 `sgees` IS 1.7–2× faster than fp64 (`refine_eig`'s docstring said otherwise — the #41 bug). **Orthogonal Schur refinement with an exact Sylvester solve is quadratic on Ginibre** (1.4e-6 → 1.8e-11 → 9e-16); the IPT/SSJ "coupling over gap" step diverges. The Sylvester had to go to C — `dtrsyl` runs at 0.16 GFLOP/s and OpenBLAS's `dtrsyl3` is slower still — with a hand-written leaf. **Measured: fp32 `sgees` + 2 sweeps beats `dgeev`-with-vectors 1.0–1.3× and `dgees` up to 1.2× on Ginibre n=250–1500 at fp64 accuracy — the campaign's first non-symmetric CPU win.** Loses to eigenvalues-only `dgeev` (0.6–0.8×); near-sym above n≈500 needs a third sweep. |
 | 43 | **Does SDC have non-speed value?** (user question) — measured, and found a defect while measuring | **`matrix_sign` had no stagnation test: `tol` is absolute but the reachable floor is set by cond(V)** (6e-13 at cond 1, 2.5e-9 at 1e3). On cond(V)≥100 it converged in 5–6 steps, spun 54 more, raised; `sdc_eigvals` then tried 12 more shifts into the same floor and fell back to `eigvals` — **10× slower than just calling dgeev, for a bit-identical answer.** Fixed. Then: **counting is 1.3–1.8× dgeev, partial spectra 1.0–1.3×, and the invariant subspace is 9 ORDERS better than the eigenvector route on a clustered spectrum (3.7e-14 vs 1.2e-02).** |
 | 42 | **The bracketed T4 run** (user ran it) | **the power-of-two worry is CLOSED on the incumbent: `xgeev` is flat** (5.7/5.4/5.2 and 1.9/1.9/1.8 ns/n³ across 250/256/264 and 500/512/520), so #36/#38's wins were real. **Halley confirmed exactly as predicted** — wins Ginibre 1.11×/1.25×/1.12×/1.11× at n=250–512 where Newton loses 0.70× at n=500; back-solved `inv/gemm` = 5.7 at n=512 against the stated 4.9 threshold. Two NEW size traps found: the **host** baseline carries dgeev's n=512 penalty (1.62–1.74×), and **cuBLAS gemm is 1.6–2.5× WORSE at n=1000 than at n=1024** — the mirror image of the CPU. SDC still loses at n≥1000. |
@@ -3455,3 +3456,97 @@ lines by hand. The unit that mattered was GFLOP/s of the leaf, and it was
 0.16.
 
 192 tests pass.
+
+
+---
+
+## #45 — "Look for breakthrough optimizations"
+
+Four candidates, each carried to a measurement. None is a breakthrough on
+this hardware, and each failure now has a number attached that says why.
+
+**1. Make the Schur sweep globally convergent — refuted.** If the trust-region
+sweep converged from far away, the fp32 `sgees` coarse solve would be
+unnecessary and the solver would be gemms plus one Sylvester per sweep. From
+four starting points, three saturation rules, 60 sweeps, Ginibre n=120/240:
+
+```
+             start   resid0 |   none   cap 0.3   cap 1.0   tanh 0.3   tanh 1.0
+          identity     0.70 |    nan   7.0e-01   6.9e-01        nan        inf
+          random Q     0.70 |    inf   7.0e-01   6.9e-01        nan        nan
+   fp32 hessenberg     0.51 |    inf   5.0e-01   4.7e-01        nan        nan
+        5 RQ steps     0.51 |    inf   5.0e-01   4.9e-01        nan        inf
+```
+
+Unsaturated it diverges; saturated it does not move. The linearized direction
+is meaningless far from a Schur form because the *pairing and ordering* of
+eigenvalues along the diagonal is what the Sylvester operator is built from,
+and from identity those are undefined. **The sweep is a refiner with a ~1e-1
+basin, not a solver.** A coarse solve that fixes the block structure is
+structural, not optional.
+
+**2. One sweep plus an O(n²) correction — shipped.** The second sweep exists
+to move the diagonal blocks by a first-order term the Sylvester already
+computes. With `U = T − L` (the block-upper part) and `K` the second Sylvester
+solution, the corrected blocks `T_II + (UK − KU)_II` carry A's eigenvalues to
+O(K²):
+
+```
+      class     n   1 sweep   1 sweep + corr   2 sweeps
+    ginibre   300   1.7e-10          4.5e-15    4.7e-15
+    ginibre  1000   4.0e-10          8.4e-15    7.9e-15
+```
+
+The first attempt dropped `(KU)_II` on the belief that `U_JI` vanishes for
+`J < I`; it is the upper part and does not. Left at 1.7e-10 until both
+commutator terms were in. Five gemms saved per solve; measured equal to two
+sweeps in wall time below n=1500 (the correction's own O(n²) work and Python
+overhead absorb it) and 1.13–1.33× at the ends. Vectorized over the 1×1 and
+2×2 blocks with two einsums; the per-block loop was ~700 tiny matmuls.
+
+**3. The CPU floor.** Eigenvalues-only, min of 3 interleaved (load ~1.4 from
+another tenant throughout; ratios only):
+
+```
+      n   dgeev   sgees   2-sweep   1sw+corr   vs dgeev
+    250      38      30        82         62      0.61x
+    500     175     190       261        318      0.55x
+   1000     800     630       943        953      0.84x
+   1500    1620    1263      2433       2149      0.75x
+```
+
+`sgees` alone is 0.75–0.85× of `dgeev`. Nothing built on top of it wins
+eigenvalues-only; the win in #44 is for the Schur form and the full
+eigendecomposition, where the incumbents (`dgees`, `dgeev`+V) are slower than
+`dgeev`. **On this CPU the non-symmetric design space is bounded by the fp32
+coarse solve, and no cheaper coarse fixes the block structure.**
+
+**4. The T4 ceiling, quantified.** The one lever with a 260:1 ratio behind it
+is fp16 tensor cores for the symmetric coarse solve (#32). It cannot pay at
+fp64 accuracy on a T4: fp64 gemm runs at 223 GFLOPS, so at n=2048 one gemm is
+77 ms, one refinement-ladder pair (4 gemms) is 308 ms, and `syevd` is 416 ms.
+**One fp64 ladder pair costs 0.75× of the incumbent before any coarse work,
+and the ladder needs two pairs from any coarse start (#32's basin table).**
+At fp32 accuracy against `ssyevd` the same arithmetic gives parity. #34's
+"the all-gemm thesis fails on GPU for symmetric" is not a tuning verdict; it
+is the fp64 throughput of a consumer card. On an A100-class part (fp64 at
+half fp32) the ladder is ~15× cheaper relative to gemm and the question
+reopens.
+
+**Where a breakthrough could still live.** Non-symmetric on GPU: `xgeev`
+measured 48–197 gemm-eq on the T4 (#42), so there is room a Schur-refinement
+solver could fill — one fp64 sweep at n=1024 is ~7 gemms ≈ 120 ms against
+`xgeev`'s 796. It needs two things that do not exist yet: a device REAL Schur
+coarse (cupy has no `gees`; fp32 `eig` gives complex eigenvectors, and a
+complex refiner is 4× the flops) and a device Sylvester (the C recursion is
+launch-bound on a GPU). Both are builds, not measurements, and the T4's
+1.5–2× run-to-run gemm variance (#42) means any win under ~1.5× would not be
+distinguishable from noise there.
+
+**Twenty-first measurement lesson.** Every "breakthrough" candidate in this
+attempt was killed by a *ratio*, not a flop count: `sgees/dgeev`, fp64-gemm/
+`syevd`, refiner-basin/starting-residual. The flop counts all favoured the
+candidates. The unit that decides is always the incumbent's cost in the
+candidate's own primitives on the hardware in front of you.
+
+194 tests pass.
