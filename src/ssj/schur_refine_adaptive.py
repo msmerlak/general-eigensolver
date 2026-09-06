@@ -63,7 +63,7 @@ def _solve_K(T_up, L, bounds):
     return _sylv_lower_c(T_up, L, bounds) if HAVE_C else sylv_lower(T_up, L, bounds)
 
 
-def refine_schur_adaptive(A, Q, bounds, tol=1e-12, max_sweeps=8, tau=None,
+def refine_schur_adaptive(A, Q, bounds, tol=1e-14, max_sweeps=8, tau=None,
                           mode="damp", grow_max=10.0, count=None):
     """Refine Schur vectors Q of A until ||L||_F/||A||_F < tol.
 
@@ -151,7 +151,7 @@ def refine_schur_adaptive(A, Q, bounds, tol=1e-12, max_sweeps=8, tau=None,
     return Q, T, hist, info
 
 
-def eig32_refined_adaptive(A, tol=1e-12, max_sweeps=8, tau=None, mode="damp",
+def eig32_refined_adaptive(A, tol=1e-14, max_sweeps=8, tau=None, mode="damp",
                            grow_max=10.0, fallback=False, count=None):
     """fp32 sgees, then adaptive fp64 sweeps. Returns (w, Q, T, hist, info).
 

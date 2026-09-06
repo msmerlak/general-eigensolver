@@ -103,3 +103,23 @@ def test_trust_region_bounds_the_step_but_does_not_converge():
     assert all(s <= 1.0 for s in info["s"]) and info["s"][0] < 1.0
     assert np.all(np.isfinite(hist)) and hist[-1] < 1e-3
     assert hist[-1] > 1e-12
+
+
+def test_exit_criterion_implies_eigenvalue_spec():
+    """Verifier-found defect (#46): tol=1e-12 on the residual declared
+    convergence after 2 sweeps on near-symmetric input while the eigenvalue
+    error was 1.6e-11..7.3e-11 (error ~ 100-450x the residual). With the
+    default tightened to 1e-14 a third sweep is taken and the spec holds."""
+    import numpy as np
+    from ssj.schur_refine_adaptive import eig32_refined_adaptive
+    for n, s in ((250, 4), (300, 3), (300, 6)):
+        W = np.random.default_rng(s).standard_normal((n, n)) / np.sqrt(n)
+        A = (W + W.T) / 2 + 0.1 * (W - W.T) / 2
+        nrm = np.linalg.norm(A, 2)
+        w, Q, T, hist, info = eig32_refined_adaptive(A)
+        ref = list(np.linalg.eigvals(A))
+        err = 0.0
+        for x in w:
+            d = np.abs(x - np.array(ref)); i = int(np.argmin(d))
+            err = max(err, float(d[i])); ref.pop(i)
+        assert err / nrm < 1e-11, (n, s, err / nrm, hist)
