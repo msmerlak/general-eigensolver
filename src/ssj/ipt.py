@@ -380,13 +380,20 @@ def refine_eig(A, w0, V0, tol=1e-13, max_iter=50, return_info=False):
     approximate eigenbasis. Note where it does NOT pay, because the arithmetic
     is unforgiving: refinement is cheap in ITERATIONS but the basis change
     costs an inverse and two gemms in COMPLEX arithmetic (~4x real), so it only
-    wins when the presolve is genuinely much cheaper than a full solve. On this
-    CPU stack it is not -- LAPACK's sgeev measured 0.905 s against dgeev's
-    0.848 s, because dgeev is latency-bound in its sequential Hessenberg and QR
-    sweeps rather than flop-bound, so halving precision buys nothing. The
-    architecture pays where a cheap approximate solve genuinely exists:
-    tensor-core hardware, tracking a slowly varying matrix, or any application
-    that already has a nearby eigenbasis in hand.
+    wins when the presolve is genuinely much cheaper than a full solve.
+
+    CORRECTION (OPTIMIZATION_LOG #44). This docstring used to record that LAPACK's sgeev
+    measured 0.905 s against dgeev's 0.848 s, i.e. that fp32 bought nothing.
+    That number was taken under the #41 packaging bug (scipy's sgeev in the
+    second OpenBLAS pool, fighting numpy's for four cores). Re-measured with
+    one BLAS: sgeev is 1.56x-1.77x FASTER than dgeev at n=300..1000, and sgees
+    1.66x-2.0x faster than dgees. The presolve IS cheap here. What loses is
+    this refinement: complex arithmetic plus a solve cost ~76 gemm-equivalents
+    at n=1000 against a budget of ~33, so fp32 sgeev + refine_eig measures
+    0.42x-0.66x of dgeev end to end. The architecture that fits the budget
+    refines the real SCHUR form instead (see ssj.schur_refine). This function
+    still pays where a nearby eigenbasis is already in hand: tracking a slowly
+    varying matrix, or refining a reduced-order model's estimate.
 
     Returns (w, V) refined, or (w, V, info) with info["converged"],
     info["iters"] and info["rate"] (the measured IPT rate in the given frame,

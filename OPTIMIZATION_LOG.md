@@ -343,6 +343,7 @@ the tail-exclusion path fires.
 | 23 | **Compiled implementation** (C + the same OpenBLAS): `csrc/purify_eigh.c` | **3.3×/4.3×/5.2× dsyevd at n=400/800/1600**, from Python's 4.2/5.3/6.7 — 1.3× is implementation, and the flop deficit is confirmed real. |
 | 24 | **Does the method transfer to non-symmetric A?** (user question) — splitter, split quality, ladder, economics | **architecture yes, splitter no.** Purification is real-line-only; sign replaces it. Split error scales with the oblique ||P||. Incumbent is 7x weaker — the bigger prize. |
 | 25 | **Race SDC-by-sign against dgeev** end to end; leaf sweep | **parity in op counts (88 vs 89 ge), 5.3x loss in wall.** Leaf lesson transfers (4x, shipped as default). The gap is one function: `matrix_sign`. |
+| 44 | **"Crack this: make a better eigensolver"** (user request) | Three levers tried, two refuted with mechanisms, one validated but unlanded. **Deflating the sign iteration**: promised 1.3–1.8× on the eigenvalues, capped at ~20% by the roundoff floor of X²−I (subspace error = floor·cond²/weight). **Impossibility bound**: sign-SDC cannot beat `xgeev` above n≈512 or `dgeev` at all — 8 Halley steps exceed 75% of `xgeev` at n=1024. **The lever that works**: fp32 `sgees` IS 1.7–2× faster than fp64 here (`refine_eig`'s docstring said otherwise — the #41 bug), and an **orthogonal Schur refinement with an exact Sylvester solve is quadratic on Ginibre** (1.4e-6 → 1.8e-11 → 9e-16). The IPT/SSJ "coupling over gap" shortcut diverges there. Shipped as `ssj.schur_refine`; **loses 0.35–0.60× in Python because the Sylvester is call-bound at 13–17 ge; the model says 1.1–1.4× in C.** Not robust at cond(V)=100. |
 | 43 | **Does SDC have non-speed value?** (user question) — measured, and found a defect while measuring | **`matrix_sign` had no stagnation test: `tol` is absolute but the reachable floor is set by cond(V)** (6e-13 at cond 1, 2.5e-9 at 1e3). On cond(V)≥100 it converged in 5–6 steps, spun 54 more, raised; `sdc_eigvals` then tried 12 more shifts into the same floor and fell back to `eigvals` — **10× slower than just calling dgeev, for a bit-identical answer.** Fixed. Then: **counting is 1.3–1.8× dgeev, partial spectra 1.0–1.3×, and the invariant subspace is 9 ORDERS better than the eigenvector route on a clustered spectrum (3.7e-14 vs 1.2e-02).** |
 | 42 | **The bracketed T4 run** (user ran it) | **the power-of-two worry is CLOSED on the incumbent: `xgeev` is flat** (5.7/5.4/5.2 and 1.9/1.9/1.8 ns/n³ across 250/256/264 and 500/512/520), so #36/#38's wins were real. **Halley confirmed exactly as predicted** — wins Ginibre 1.11×/1.25×/1.12×/1.11× at n=250–512 where Newton loses 0.70× at n=500; back-solved `inv/gemm` = 5.7 at n=512 against the stated 4.9 threshold. Two NEW size traps found: the **host** baseline carries dgeev's n=512 penalty (1.62–1.74×), and **cuBLAS gemm is 1.6–2.5× WORSE at n=1000 than at n=1024** — the mirror image of the CPU. SDC still loses at n≥1000. |
 | 41 | **Full optimize SDC** (user request, 14-agent workflow) | **the biggest win was a PACKAGING bug: numpy and scipy ship separate OpenBLAS pools and fight on 4 cores — 2.0×–6.1× end to end**, accuracy unchanged. My cost table was stale (inverse 5.35→3.90) and mis-sized two levers. **Protocol sizes were powers of two: dgeev takes an 88% cache penalty at n=512**, so SDC's "win" there was an artifact — off the trap it loses 1.35–1.54×. All five levers refuted or noise. |
@@ -3222,3 +3223,172 @@ nothing (it loses 3 orders on residual there). The partial-spectrum win is
 1.0–1.3×, inside the range where implementation noise lives. And every number
 here is single-threaded CPU Python; the C port and the GPU port were not
 re-measured for these three capabilities.
+
+
+---
+
+## #44 — "Crack this: make a better eigensolver"
+
+The request was open-ended, so the first job was to find the one lever the
+campaign had not pulled, and to measure whether it exists before building on
+it. Three candidates, in the order they were tried.
+
+### 1. Deflating the sign iteration — refuted, with the mechanism
+
+The shipped sign iteration pays a full inverse per step until *every*
+eigenvalue of X reaches ±1, and the count is set by the few eigenvalues nearest
+the splitting line. Simulated exactly on the eigenvalues (X_k = f_k(A), so the
+scalar map reproduces the matrix spectrum):
+
+```
+  ginibre n=400 (scaled Newton, shipped)
+    k   #unconverged   median |x²−1|   worst
+    8        400          2.7e-05      1.4e+00
+    9        400          4.5e-07      4.0e-01
+   10        400          1.3e-06      6.3e-02     <- median went UP
+   11        400          1.2e-08      9.3e-04
+   12          2          5.8e-15      2.2e-07
+   13          0          1.0e-39      1.2e-14
+```
+
+Two findings. **The determinantal scaling couples the bulk to the stragglers**:
+μ = |det X|^(−1/n) is dragged by the escaping eigenvalues and re-kicks the
+converged ones off ±1, which is why the median stalls at 1e-5..1e-8 for four
+steps instead of squaring. And stopping the scaling alone does nothing (13/15/
+12/13 steps either way): it only *enables* deflation, by letting the bulk reach
+1e-12 while the stragglers are still far. Scalar simulation of "scale 3 steps,
+then plain Newton, deflate the ≤ n/20 stragglers" promised **1.34×/1.56×
+(Ginibre 400/1000), 1.84×/1.72× (near-sym)** on the sign function.
+
+The matrix version killed it. The slow subspace is range(X²−I), found by a
+randomized probe, and its singular values at the promised deflation point are a
+*continuum*, not a gap:
+
+```
+  ginibre n=400, k=9:  s = 2.9e+01, 5.0e-06, 4.4e-08, 1.1e-12, 4.3e-13 ...
+                                                       ^ roundoff floor of X²−I
+```
+
+A deflated direction's subspace is known only to (floor × cond²)/(its weight),
+so anything below ~1e3 in weight cannot be split off to the 1e-11 gate — and
+those are exactly the directions that would converge in two more steps anyway.
+The one legal deflation point is k=10 with r=4: **three steps saved of
+thirteen**, ~20% of the sign function, not 1.3–1.8×. A prototype confirmed it
+(accurate everywhere, retries exhausted on every case where the thresholds
+tried to deflate the continuum). The same floor argument bounds any deflation
+scheme for this iteration.
+
+### 2. The impossibility bound for sign-function SDC
+
+Combining #42's T4 numbers with the deflation ceiling: at n=1024 the 8 Halley
+steps alone cost ~600 ms, which is over 75% of `xgeev`'s 796 ms, before the
+QR, the gemms and two half-size leaves. On CPU the sign iteration is ~47 of a
+split's ~57 gemm-equivalents and `dgeev` is ~83; with the leaves at ~21 the
+model sits at parity and the implementation at 0.5–0.7×. **No sign-iteration
+SDC beats `xgeev` above n≈512 on a T4, or `dgeev` on this CPU.** This closes
+the question #25–#43 circled.
+
+### 3. The lever that works: fp32 LAPACK + fp64 orthogonal Schur refinement
+
+The symmetric champion is "cheap coarse solve + refinement ladder". #24 found
+the ladder loses its Newton–Schulz half on non-symmetric input because it
+re-orthonormalizes eigenvectors, which are not orthogonal. **The Schur form is
+orthogonal by definition.** So refine that:
+
+```
+  T = Qᵀ A Q,  L = part of T below its diagonal blocks
+  block-strictly-lower K with (T_up K − K T_up)_lower = −L
+  Q ← polar( Q (I + K − Kᵀ) )
+```
+
+Three prerequisites, each measured rather than assumed:
+
+*Is fp32 LAPACK actually faster here?* #20 found `ssyevd` = `dsyevd` (ambush
+#6), and `refine_eig`'s docstring recorded `sgeev` 0.905 s vs `dgeev` 0.848 s.
+Re-measured after the #41 packaging fix:
+
+```
+     n   zgees   cgees  ratio   dgees   sgees  ratio   dgeev  sgeev  ratio
+   300    92.6    55.5   1.67    38.0    19.1   2.00    44.8   28.8   1.56
+   600   465.8   273.8   1.70   208.5   125.4   1.66   231.5  131.0   1.77
+  1000  1116.6   665.4   1.68   478.7   259.9   1.84   528.3  316.4   1.67
+```
+
+**Yes.** The docstring's number was the packaging bug — scipy's `sgeev` in the
+second OpenBLAS pool. The non-symmetric ambush does not repeat. Corrected in
+place.
+
+*Does the refinement converge on non-normal input?* Two ways to solve for K:
+
+```
+  ginibre n=300, ||L||_F/||A||_F per sweep, from a perturbed exact Schur form
+     eps    mode | sweep 0  ->  1  ->  2  ->  3
+   1e-04   diag  | 1.6e-03 -> 1.6e-03 -> 2.1e-03 -> 2.3e-03   DIVERGES
+   1e-04   sylv  | 1.6e-03 -> 1.8e-06 -> 3.0e-10 -> 2.6e-15   quadratic
+   1e-06   sylv  | 1.6e-05 -> 1.8e-10 -> 2.8e-15
+```
+
+`diag` is K_ij = −L_ij/(t_i − t_j) — the IPT/SSJ "coupling over gap" step. It
+drops the (U K − K U) terms, U = strict-upper(T), which are O(‖U‖‖K‖); for
+Ginibre ‖U‖_F ≈ ‖A‖_F/√2 against gaps ~1/n, and it **diverges**. `sylv` is the
+exact triangular Sylvester solve and is **quadratic**: two sweeps from fp32
+accuracy reach fp64. This is the non-symmetric counterpart of #43's finding —
+the perturbative step is the ρ→0 limit, and non-normality is what puts ρ ≫ 1.
+
+*Does `refine_eig` (the existing eigenvector refiner) already do it?* No:
+0.42×/0.55×/0.66× of `dgeev` at n=300/600/1000. Everything in it is complex128
+(4× real) plus a solve, ~76 gemm-equivalents against a budget of ~33.
+
+**Built and validated** (`ssj.schur_refine`, real arithmetic, 2×2 blocks kept
+atomic, recursive level-3 Sylvester with `dtrsyl` leaves, verified against a
+dense solve to 3e-18). Three bugs on the way, all now documented at the point
+of use: `dtrsyl` detects 2×2 blocks by a nonzero subdiagonal so the operator
+must be built from T_up, not T (‖K‖ = 1.3e3 for ‖L‖ = 5e-3 otherwise); the
+fp32 Q is orthogonal only to 1.1e-5 and must be polished before the residual
+means anything (a reported 8.5e-16 was really 1.1e-6); and the polar must be
+applied every sweep, because a deferred one is a symmetric correction, not a
+rotation.
+
+```
+  sweeps=2, from fp32 sgees
+     matrix    n       h0       h1    final  ||QᵀQ−I||      dlam
+    ginibre  300  1.4e-06  1.8e-11  9.1e-16    1.4e-15   4.7e-15
+    ginibre  600  2.1e-06  1.1e-10  9.8e-16    1.5e-15   6.1e-15
+   near-sym  300  1.6e-06  5.2e-10  4.4e-14    2.4e-15   2.0e-13
+   near-sym  600  2.2e-06  4.4e-07  1.4e-07    1.9e-06   4.3e-05   not to spec
+    planted  600  4.7e-07  1.6e-02  3.4e+00    5.5e+07   1.6e+06   diverged
+```
+
+**Works to spec on Ginibre and moderately non-normal input; not yet on
+cond(V) = 100.** Schur vectors are 1/sep-sensitive, and there the fp32 vectors
+sit 0.1 away from the fp64 ones despite a 1e-7 residual (‖K‖/‖L‖ = 2.8e5). The
+linearization breaks. A trust region on K — SSJ's saturation, needed here for
+SSJ's reason — is the obvious fix and is untested.
+
+**The race, Ginibre, and where it stands:**
+
+```
+     n   dgeev   dgees  dgeev+V   sgees   fp32+2sw   vs dgeev  vs dgees  vs dgeev+V
+   300    29.9    36.7     40.6    19.7      85.2      0.35x     0.43x     0.48x
+   600   189.7   214.1    237.4   131.0     337.9      0.56x     0.63x     0.70x
+  1000   395.3   468.0    491.5   256.9     661.0      0.60x     0.71x     0.74x
+```
+
+It **loses**, and the reason is one kernel: the Python Sylvester costs 13–17
+gemm-equivalents at n=1000 and leaf size does not move it (48 → 400 tested).
+The flops are n³/3 ≈ 7 ms; the rest is hundreds of small gemm calls and
+copies. In C at gemm rate the model reads: sgees 257 + 2×(Sylvester ~10 + 5
+gemms) + polish ≈ 353 ms → **1.12× dgeev (eigenvalues), 1.33× dgees, 1.39×
+dgeev with vectors.** That would be the campaign's first non-symmetric win on
+CPU. It is a model, not a measurement, and the two things that separate it
+from one are a ~100-line C Sylvester and a trust region.
+
+**Nineteenth measurement lesson.** Every negative result in this attempt came
+from a scalar or per-kernel model that was internally consistent and wrong in
+place: the eigenvalue simulation was exact and missed the roundoff floor; the
+per-kernel Sylvester flop count was right and missed the call overhead; the
+docstring's sgeev number was a real measurement of the wrong configuration.
+**The unit of truth is the end-to-end race on the real matrix class, and
+nothing smaller has predicted one correctly yet.**
+
+191 tests pass.
