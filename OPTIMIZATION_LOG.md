@@ -3550,3 +3550,42 @@ candidates. The unit that decides is always the incumbent's cost in the
 candidate's own primitives on the hardware in front of you.
 
 194 tests pass.
+
+
+### #45 follow-up, idea 3 — eigenvalues-only in a NON-ORTHOGONAL chart (candidate, not raced)
+
+`ssj.schur_refine_nonorth.eigvals32_nonorth`: same fp32 `sgees`, same two
+Sylvesters and the same (UK−KU)_II correction as `eigvals32_refined`, but the
+one sweep is the exact non-orthogonal similarity T ← (I+K)⁻¹(T + TK) — one gemm
+plus a unit-lower `dtrsm` — instead of Q(I+K−Kᵀ), polar, QᵀAQ (5 gemms). The
+start is T₀ = Q32⁻¹(A Q32) by `dgetrf`/`dgetrs` (1 gemm + 4/3 gemm-eq of flops)
+instead of polar + QᵀAQ (4 gemms). Both BLAS calls go through NumPy's own
+OpenBLAS via ctypes: scipy's `solve_triangular` in a second pool measured
+19 gemm-eq for 0.5 gemm-eq of flops (#41 again).
+
+```
+  gemm-eq per solve (gemms + solve flops at gemm rate):  shipped 9 + 2 Sylv
+                                                          'lu'    3.83 + 2 Sylv
+  nearest-match eigenvalue error / ||A||_2:
+        class     n   shipped      'lu'   'polar2'   'polar1'  ||K1||   ||L1||
+      ginibre   250   3.1e-15   3.0e-15    2.6e-15    2.2e-11  2.2e-05  1.9e-10
+      ginibre   500   7.2e-15   6.3e-15    5.6e-15    3.9e-11  3.1e-05  6.6e-10
+      ginibre  1000   8.3e-15   1.1e-14    8.4e-15    7.3e-11  1.2e-04  2.5e-09
+     near-sym   500   7.0e-12   6.4e-12    6.3e-12    4.9e-11  1.2e-03  9.4e-09
+   planted1e2   300   4.5e-16   4.7e-16    3.9e-16    8.2e-13  1.8e-04  3.2e-08
+```
+
+The chart being non-orthogonal costs nothing in accuracy on any class,
+including cond(V)=1e2 (the similarity is exact; cond(I+K) = 1 + O(1e-4)). The
+`polar1` column is the mechanism: a once-polished Q has orthogonality defect
+~1e-10, the orthogonal sweep's own polar removes it, this chart never does, so
+QᵀAQ is a similarity only to 1e-10 and the eigenvalues carry it. The start
+must be exact (LU) or a two-step polar (7.5 gemm-eq).
+
+Measured kernel rates through NumPy's pool at n=1000 (loadavg 3.2, ratios
+only): dtrsm 0.78, dgetrf 0.78, dgetrs 1.4 gemm-eq — so the 3.83 paper count is
+~5 gemm-eq in wall, against 9. Model at the quiet-box rates of the first probe
+(gemm 9.6 ms, Sylvester 44 ms, sgees 462, dgeev 652 at n=1000): shipped
+462+86+88 = 636 ms, candidate 462+48+88 = 598 ms, i.e. ~0.94× → ~1.09× of
+`dgeev`. NOT RACED: the box carried three other explorers (loadavg 19.6) for
+the whole session. `bench_nonorth_race.py` is the self-contained race.
