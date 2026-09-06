@@ -189,9 +189,15 @@ def sylv_lower(T_up, L, bounds):
     return K
 
 
-def refine_schur(A, Q, bounds, sweeps=2, count=None):
+def refine_schur(A, Q, bounds, sweeps=2, count=None, sylv=None):
     """Refine Schur vectors Q of A. Returns (Q, T, hist) with hist the
-    residual ||L||_F/||A||_F entering each sweep and at exit."""
+    residual ||L||_F/||A||_F entering each sweep and at exit.
+
+    `sylv(T_up, L, bounds) -> K` overrides the Sylvester solve (used by
+    `schur_refine_par` to plug in the OpenMP variant); default is the C
+    recursion if built, else the Python reference."""
+    if sylv is None:
+        sylv = _sylv_lower_c if HAVE_C else sylv_lower
     n = A.shape[0]
     eye = np.eye(n)
     mask = _lower_mask(n, bounds)
@@ -211,8 +217,7 @@ def refine_schur(A, Q, bounds, sweeps=2, count=None):
         if count is not None:
             count["gemm"] += 2
         T_up = T - L
-        K = (_sylv_lower_c(T_up, L, bounds) if HAVE_C
-             else sylv_lower(T_up, L, bounds))
+        K = sylv(T_up, L, bounds)
         if count is not None:
             count["sylv"] += 1
         Q = polar_ns(Q @ (eye + (K - K.T)))
@@ -299,12 +304,12 @@ def eigvals32_refined(A, count=None):
     return w
 
 
-def eig32_refined(A, sweeps=2, count=None):
+def eig32_refined(A, sweeps=2, count=None, sylv=None):
     """Eigenvalues and a real Schur form of A: fp32 sgees, then `sweeps` fp64
-    refinement sweeps. Returns (w, Q, T, hist)."""
+    refinement sweeps. Returns (w, Q, T, hist). `sylv` as in `refine_schur`."""
     A = np.asarray(A, dtype=np.float64)
     T32, Q32 = sla.schur(A.astype(np.float32))
     bounds = block_bounds(T32)
     Q, T, hist = refine_schur(A, Q32.astype(np.float64), bounds,
-                              sweeps=sweeps, count=count)
+                              sweeps=sweeps, count=count, sylv=sylv)
     return schur_eigvals(T, bounds), Q, T, hist
